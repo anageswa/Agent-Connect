@@ -1,0 +1,426 @@
+-- AgentLayer schema. Run as a superuser via `agentctl db migrate`. Idempotent.
+--
+-- Security model
+--   * agentlayer_owner (NOLOGIN) owns every object. Applications never connect as it.
+--   * ingest_app / query_app are non-superuser, NOBYPASSRLS login roles.
+--   * Every tenant table has ROW LEVEL SECURITY ENABLED *and FORCED*; rows are
+--     visible only when app.tenant_id is set for the transaction. Unset = no rows.
+--   * devices/tenants are not granted to apps at all; device lookup goes through
+--     one SECURITY DEFINER function keyed by certificate fingerprint.
+--   * ingest_batches is append-only for apps (no UPDATE/DELETE grant): it is the
+--     idempotency ledger and the audit trail of every upload.
+-- Scale model
+--   * records is hash-partitioned by tenant_id (8 partitions now; re-partition or
+--     move big tenants to their own database later: a "bridge/silo" tier).
+
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agentlayer_owner') THEN
+    CREATE ROLE agentlayer_owner NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ingest_app') THEN
+    CREATE ROLE ingest_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'query_app') THEN
+    CREATE ROLE query_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+  END IF;
+END $$;
+
+CREATE SCHEMA IF NOT EXISTS app AUTHORIZATION agentlayer_owner;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+
+SET ROLE agentlayer_owner;
+
+CREATE TABLE IF NOT EXISTS app.tenants (
+  id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name       text NOT NULL CHECK (length(name) BETWEEN 1 AND 200),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS app.devices (
+  id          text PRIMARY KEY CHECK (id ~ '^[a-z0-9][a-z0-9-]{2,62}$'),
+  tenant_id   uuid NOT NULL REFERENCES app.tenants(id),
+  cert_sha256 text NOT NULL UNIQUE CHECK (cert_sha256 ~ '^[0-9a-f]{64}$'),
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  revoked_at  timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS app.companies (
+  tenant_id    uuid NOT NULL REFERENCES app.tenants(id),
+  guid         text NOT NULL,
+  name         text NOT NULL,
+  first_seen   timestamptz NOT NULL DEFAULT now(),
+  last_sync_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, guid)
+);
+
+CREATE TABLE IF NOT EXISTS app.records (
+  tenant_id    uuid   NOT NULL,
+  company_guid text   NOT NULL,
+  kind         text   NOT NULL CHECK (kind IN ('group','ledger','stockitem','voucher')),
+  guid         text   NOT NULL,
+  master_id    bigint NOT NULL DEFAULT 0,
+  alter_id     bigint NOT NULL,
+  data         jsonb  NOT NULL,
+  deleted_at   timestamptz,
+  synced_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, company_guid, kind, guid)
+) PARTITION BY HASH (tenant_id);
+
+DO $$ BEGIN
+  FOR i IN 0..7 LOOP
+    EXECUTE format('CREATE TABLE IF NOT EXISTS app.records_p%s PARTITION OF app.records FOR VALUES WITH (MODULUS 8, REMAINDER %s)', i, i);
+  END LOOP;
+END $$;
+
+CREATE INDEX IF NOT EXISTS records_live_by_alter ON app.records (tenant_id, company_guid, kind, alter_id) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS records_voucher_date ON app.records (tenant_id, company_guid, (data->>'date')) WHERE kind = 'voucher' AND deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS app.ingest_batches (
+  tenant_id       uuid NOT NULL,
+  idempotency_key text NOT NULL,
+  device_id       text NOT NULL,
+  company_guid    text NOT NULL,
+  kind            text NOT NULL,
+  from_alter_id   bigint NOT NULL,
+  to_alter_id     bigint NOT NULL,
+  record_count    int NOT NULL,
+  accepted        int NOT NULL,
+  stale           int NOT NULL,
+  tombstoned      int NOT NULL,
+  received_at     timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, idempotency_key)
+);
+
+-- Row-level security: tenant isolation enforced by the database, not app code.
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['companies','records','ingest_batches'] LOOP
+    EXECUTE format('ALTER TABLE app.%I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE app.%I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON app.%I', t);
+    EXECUTE format($p$CREATE POLICY tenant_isolation ON app.%I
+      USING      (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+      WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)$p$, t);
+  END LOOP;
+END $$;
+
+-- The only path from a certificate to a tenant. Revoked devices return nothing.
+CREATE OR REPLACE FUNCTION app.lookup_device(fp text)
+RETURNS TABLE (device_id text, tenant_id uuid)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  SELECT d.id, d.tenant_id FROM app.devices d WHERE d.cert_sha256 = fp AND d.revoked_at IS NULL
+$$;
+
+REVOKE ALL ON ALL TABLES IN SCHEMA app FROM ingest_app, query_app;
+REVOKE ALL ON FUNCTION app.lookup_device(text) FROM PUBLIC;
+GRANT USAGE ON SCHEMA app TO ingest_app, query_app;
+GRANT SELECT, INSERT, UPDATE ON app.records, app.companies TO ingest_app;
+GRANT SELECT, INSERT ON app.ingest_batches TO ingest_app;           -- append-only
+GRANT EXECUTE ON FUNCTION app.lookup_device(text) TO ingest_app;
+GRANT SELECT ON app.records, app.companies TO query_app;            -- read-only for the AI query layer
+
+RESET ROLE;
+
+-- ===================== Web app, AI and write-back (v0.2) =====================
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'web_app') THEN
+    CREATE ROLE web_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+  END IF;
+END $$;
+
+SET ROLE agentlayer_owner;
+
+CREATE TABLE IF NOT EXISTS app.users (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id       uuid NOT NULL REFERENCES app.tenants(id),
+  email           text NOT NULL UNIQUE CHECK (email = lower(email)),
+  name            text NOT NULL,
+  role            text NOT NULL CHECK (role IN ('owner','accountant','viewer')),
+  pw_hash         text NOT NULL,
+  approver_key_id text UNIQUE,
+  approver_spki   text,      -- base64 SPKI of the ECDSA P-256 key held in the owner's browser
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS app.tenant_settings (
+  tenant_id             uuid PRIMARY KEY REFERENCES app.tenants(id),
+  show_ai_cost          boolean NOT NULL DEFAULT false,   -- off for customers; operators/demos turn it on
+  monthly_ai_budget_usd numeric(10,2) NOT NULL DEFAULT 2.00
+);
+
+-- Drafted entries. The AI only ever creates rows here; nothing reaches Tally
+-- without an owner's signature, which the connector verifies on the Tally PC.
+CREATE TABLE IF NOT EXISTS app.drafts (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id       uuid NOT NULL REFERENCES app.tenants(id),
+  company_guid    text NOT NULL,
+  created_by      uuid NOT NULL REFERENCES app.users(id),
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  source_text     text NOT NULL CHECK (length(source_text) <= 2000),
+  voucher         jsonb NOT NULL,
+  method          text NOT NULL,            -- rules | ai
+  status          text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','posted','failed')),
+  pending_payload text,                     -- exact bytes the approver signs
+  approved_by     uuid REFERENCES app.users(id),
+  approved_at     timestamptz,
+  signature       text,
+  approver_key_id text,
+  posted_at       timestamptz,
+  tally_result    text,
+  CONSTRAINT maker_checker CHECK (approved_by IS NULL OR approved_by <> created_by),
+  CONSTRAINT signed_when_approved CHECK (status IN ('pending','rejected') OR (approved_by IS NOT NULL AND signature IS NOT NULL AND pending_payload IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS drafts_by_status ON app.drafts (tenant_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS app.ai_usage (
+  id                 bigserial,
+  tenant_id          uuid NOT NULL,
+  user_id            uuid,
+  at                 timestamptz NOT NULL DEFAULT now(),
+  tier               text NOT NULL,         -- cache | rules | classifier | agent | extract
+  model              text,
+  input_tokens       int NOT NULL DEFAULT 0,
+  cache_read_tokens  int NOT NULL DEFAULT 0,
+  cache_write_tokens int NOT NULL DEFAULT 0,
+  output_tokens      int NOT NULL DEFAULT 0,
+  usd                numeric(12,6) NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS app.answer_cache (
+  tenant_id    uuid NOT NULL,
+  cache_key    text NOT NULL,
+  data_version text NOT NULL,
+  answer       jsonb NOT NULL,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, cache_key, data_version)
+);
+
+CREATE TABLE IF NOT EXISTS app.audit_events (
+  id        bigserial,
+  tenant_id uuid NOT NULL,
+  at        timestamptz NOT NULL DEFAULT now(),
+  actor     text NOT NULL,
+  action    text NOT NULL,
+  detail    jsonb NOT NULL DEFAULT '{}',
+  PRIMARY KEY (tenant_id, id)
+);
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['users','tenant_settings','drafts','ai_usage','answer_cache','audit_events'] LOOP
+    EXECUTE format('ALTER TABLE app.%I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE app.%I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON app.%I', t);
+    EXECUTE format($p$CREATE POLICY tenant_isolation ON app.%I
+      USING      (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+      WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)$p$, t);
+  END LOOP;
+END $$;
+
+-- Login happens before a tenant is known: one narrow definer function. Because
+-- RLS is FORCED (it binds even the owner), the owner role gets a read-only
+-- policy on users; no application role is a member of agentlayer_owner.
+DROP POLICY IF EXISTS owner_login_lookup ON app.users;
+CREATE POLICY owner_login_lookup ON app.users FOR SELECT TO agentlayer_owner USING (true);
+CREATE OR REPLACE FUNCTION app.find_user(p_email text)
+RETURNS TABLE (id uuid, tenant_id uuid, name text, role text, pw_hash text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  SELECT u.id, u.tenant_id, u.name, u.role, u.pw_hash FROM app.users u WHERE u.email = lower(p_email)
+$$;
+
+-- Draft lifecycle rules enforced in the database (defence in depth):
+--   * content is frozen once it leaves 'pending'
+--   * only an owner of the same tenant with a registered key may approve
+--   * web_app may move pending -> approved/rejected; only ingest_app may move approved -> posted/failed
+CREATE OR REPLACE FUNCTION app.draft_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = app, pg_temp AS $$
+DECLARE r text; k text;
+BEGIN
+  IF OLD.status <> 'pending' AND (NEW.voucher IS DISTINCT FROM OLD.voucher OR NEW.pending_payload IS DISTINCT FROM OLD.pending_payload
+      OR NEW.signature IS DISTINCT FROM OLD.signature OR NEW.approved_by IS DISTINCT FROM OLD.approved_by) THEN
+    RAISE EXCEPTION 'draft % is % and can no longer be changed', OLD.id, OLD.status;
+  END IF;
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    IF NOT ((OLD.status = 'pending'  AND NEW.status IN ('approved','rejected') AND session_user = 'web_app')
+         OR (OLD.status = 'approved' AND NEW.status IN ('posted','failed')     AND session_user = 'ingest_app')) THEN
+      RAISE EXCEPTION 'illegal draft transition % -> % by %', OLD.status, NEW.status, session_user;
+    END IF;
+  END IF;
+  IF NEW.status = 'approved' AND OLD.status = 'pending' THEN
+    SELECT u.role, u.approver_key_id INTO r, k FROM app.users u WHERE u.id = NEW.approved_by AND u.tenant_id = NEW.tenant_id;
+    IF r IS DISTINCT FROM 'owner' OR k IS NULL OR k IS DISTINCT FROM NEW.approver_key_id THEN
+      RAISE EXCEPTION 'approver must be an owner of this tenant using their registered key';
+    END IF;
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS draft_guard ON app.drafts;
+CREATE TRIGGER draft_guard BEFORE UPDATE ON app.drafts FOR EACH ROW EXECUTE FUNCTION app.draft_guard();
+
+REVOKE ALL ON FUNCTION app.find_user(text) FROM PUBLIC;
+GRANT USAGE ON SCHEMA app TO web_app;
+GRANT EXECUTE ON FUNCTION app.find_user(text) TO web_app;
+GRANT SELECT ON app.records, app.companies, app.ingest_batches, app.tenant_settings TO web_app;
+GRANT SELECT (id, tenant_id, email, name, role, approver_key_id, approver_spki, created_at) ON app.users TO web_app;
+GRANT UPDATE (approver_key_id, approver_spki) ON app.users TO web_app;
+GRANT SELECT, INSERT ON app.drafts TO web_app;
+GRANT UPDATE (status, pending_payload, approved_by, approved_at, signature, approver_key_id) ON app.drafts TO web_app;
+GRANT SELECT, INSERT ON app.ai_usage, app.audit_events, app.answer_cache TO web_app;
+GRANT USAGE ON SEQUENCE app.ai_usage_id_seq, app.audit_events_id_seq TO web_app;
+GRANT SELECT ON app.drafts TO ingest_app;
+GRANT UPDATE (status, posted_at, tally_result) ON app.drafts TO ingest_app;
+GRANT INSERT ON app.audit_events TO ingest_app;
+GRANT USAGE ON SEQUENCE app.audit_events_id_seq TO ingest_app;
+
+RESET ROLE;
+
+-- ===================== Parity features (v0.3) =====================
+SET ROLE agentlayer_owner;
+
+ALTER TABLE app.users ADD COLUMN IF NOT EXISTS totp_secret_enc text;          -- AES-GCM encrypted, never plaintext
+ALTER TABLE app.users ADD COLUMN IF NOT EXISTS totp_enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE app.users ADD COLUMN IF NOT EXISTS totp_last_step bigint NOT NULL DEFAULT 0; -- replay protection
+ALTER TABLE app.users ADD COLUMN IF NOT EXISTS wa_phone text UNIQUE;           -- E.164 digits, set when linked
+ALTER TABLE app.users ADD COLUMN IF NOT EXISTS wa_pending_phone text;
+ALTER TABLE app.users ADD COLUMN IF NOT EXISTS wa_code_hash text;
+ALTER TABLE app.users ADD COLUMN IF NOT EXISTS wa_code_expires timestamptz;
+
+CREATE TABLE IF NOT EXISTS app.quotes (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES app.tenants(id),
+  company_guid text NOT NULL,
+  number       text NOT NULL,
+  party        text NOT NULL,
+  doc          jsonb NOT NULL,
+  status       text NOT NULL DEFAULT 'open' CHECK (status IN ('open','ordered','cancelled')),
+  draft_id     uuid REFERENCES app.drafts(id),
+  created_by   uuid NOT NULL REFERENCES app.users(id),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, company_guid, number)
+);
+
+CREATE TABLE IF NOT EXISTS app.share_links (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES app.tenants(id),
+  company_guid text NOT NULL,
+  party        text NOT NULL,
+  created_by   uuid NOT NULL REFERENCES app.users(id),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  expires_at   timestamptz NOT NULL,
+  revoked      boolean NOT NULL DEFAULT false,
+  views        int NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS app.pack_schedules (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES app.tenants(id),
+  company_guid text NOT NULL,
+  pack         text NOT NULL CHECK (pack IN ('mis','dunning','close')),
+  frequency    text NOT NULL CHECK (frequency IN ('monthly','weekly')),
+  day          int NOT NULL CHECK (day BETWEEN 1 AND 28),  -- day of month, or ISO weekday 1-7 for weekly
+  created_by   uuid NOT NULL REFERENCES app.users(id),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  last_run_at  timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS app.pack_files (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES app.tenants(id),
+  company_guid text NOT NULL,
+  pack         text NOT NULL,
+  schedule_id  uuid REFERENCES app.pack_schedules(id) ON DELETE SET NULL,
+  filename     text NOT NULL,
+  content      bytea NOT NULL CHECK (octet_length(content) < 10485760),
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS app.api_tokens (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES app.tenants(id),
+  user_id      uuid NOT NULL REFERENCES app.users(id),
+  company_guid text NOT NULL,
+  name         text NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+  token_hash   text NOT NULL UNIQUE,              -- sha256; the token itself is shown once and never stored
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  expires_at   timestamptz NOT NULL,
+  last_used_at timestamptz,
+  revoked      boolean NOT NULL DEFAULT false
+);
+
+ALTER TABLE app.pack_schedules ADD COLUMN IF NOT EXISTS lang text NOT NULL DEFAULT 'ta' CHECK (lang IN ('en','hi','ta'));
+
+-- WhatsApp message ids already processed (Meta retries deliveries). No tenant data.
+CREATE TABLE IF NOT EXISTS app.wa_seen (message_id text PRIMARY KEY, at timestamptz NOT NULL DEFAULT now());
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['quotes','share_links','pack_schedules','pack_files','api_tokens'] LOOP
+    EXECUTE format('ALTER TABLE app.%I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE app.%I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON app.%I', t);
+    EXECUTE format($p$CREATE POLICY tenant_isolation ON app.%I
+      USING      (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+      WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)$p$, t);
+  END LOOP;
+  -- pre-tenant lookups run as the owner through the definer functions below
+  FOREACH t IN ARRAY ARRAY['share_links','api_tokens','pack_schedules'] LOOP
+    EXECUTE format('DROP POLICY IF EXISTS owner_lookup ON app.%I', t);
+    EXECUTE format('CREATE POLICY owner_lookup ON app.%I FOR ALL TO agentlayer_owner USING (true) WITH CHECK (true)', t);
+  END LOOP;
+END $$;
+
+CREATE OR REPLACE FUNCTION app.share_link(p_id uuid)
+RETURNS TABLE (tenant_id uuid, company_guid text, party text, expires_at timestamptz, revoked boolean)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  SELECT s.tenant_id, s.company_guid, s.party, s.expires_at, s.revoked FROM app.share_links s WHERE s.id = p_id
+$$;
+
+CREATE OR REPLACE FUNCTION app.api_token(p_hash text)
+RETURNS TABLE (id uuid, tenant_id uuid, user_id uuid, company_guid text, role text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  SELECT t.id, t.tenant_id, t.user_id, t.company_guid, u.role FROM app.api_tokens t JOIN app.users u ON u.id = t.user_id
+  WHERE t.token_hash = p_hash AND NOT t.revoked AND t.expires_at > now()
+$$;
+
+CREATE OR REPLACE FUNCTION app.wa_user(p_phone text)
+RETURNS TABLE (id uuid, tenant_id uuid, name text, role text, linked boolean)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  SELECT u.id, u.tenant_id, u.name, u.role, u.wa_phone = p_phone FROM app.users u
+  WHERE u.wa_phone = p_phone OR (u.wa_pending_phone = p_phone AND u.wa_code_expires > now())
+  ORDER BY (u.wa_phone = p_phone) DESC LIMIT 1
+$$;
+
+-- Atomically claims due schedules (safe with many web replicas): returns tenant + id.
+CREATE OR REPLACE FUNCTION app.claim_due_packs()
+RETURNS TABLE (id uuid, tenant_id uuid)
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  UPDATE app.pack_schedules s SET last_run_at = now()
+  WHERE s.id IN (
+    SELECT p.id FROM app.pack_schedules p
+    WHERE (p.frequency = 'monthly' AND extract(day FROM now() AT TIME ZONE 'Asia/Kolkata') >= p.day
+             AND (p.last_run_at IS NULL OR date_trunc('month', p.last_run_at AT TIME ZONE 'Asia/Kolkata') < date_trunc('month', now() AT TIME ZONE 'Asia/Kolkata')))
+       OR (p.frequency = 'weekly' AND extract(isodow FROM now() AT TIME ZONE 'Asia/Kolkata') >= p.day
+             AND (p.last_run_at IS NULL OR date_trunc('week', p.last_run_at AT TIME ZONE 'Asia/Kolkata') < date_trunc('week', now() AT TIME ZONE 'Asia/Kolkata')))
+    FOR UPDATE SKIP LOCKED LIMIT 20)
+  RETURNING s.id, s.tenant_id
+$$;
+
+REVOKE ALL ON FUNCTION app.share_link(uuid), app.api_token(text), app.wa_user(text), app.claim_due_packs() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.share_link(uuid), app.api_token(text), app.wa_user(text), app.claim_due_packs() TO web_app;
+GRANT SELECT, INSERT, UPDATE ON app.quotes TO web_app;
+GRANT SELECT, INSERT ON app.share_links TO web_app;
+GRANT UPDATE (revoked, views) ON app.share_links TO web_app;
+GRANT SELECT, INSERT, DELETE ON app.pack_schedules TO web_app;
+GRANT SELECT, INSERT ON app.pack_files TO web_app;
+GRANT SELECT, INSERT ON app.api_tokens TO web_app;
+GRANT UPDATE (last_used_at, revoked) ON app.api_tokens TO web_app;
+GRANT SELECT, INSERT ON app.wa_seen TO web_app;
+GRANT SELECT (totp_enabled, wa_phone, wa_pending_phone, wa_code_expires) ON app.users TO web_app;
+GRANT SELECT (totp_secret_enc, totp_last_step, wa_code_hash) ON app.users TO web_app;
+GRANT UPDATE (totp_secret_enc, totp_enabled, totp_last_step, wa_phone, wa_pending_phone, wa_code_hash, wa_code_expires) ON app.users TO web_app;
+
+RESET ROLE;

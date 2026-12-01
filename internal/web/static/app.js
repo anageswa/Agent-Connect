@@ -1,0 +1,849 @@
+"use strict";
+// AgentLayer web app. No framework, no inline script (strict CSP). All data is
+// inserted with textContent, never innerHTML.
+
+const S = { me: null, company: null, page: "dashboard", chat: [], dashboard: null, ledgers: null, draftText: "" };
+
+// ---------- helpers ----------
+function el(tag, attrs, ...kids) {
+  const svg = ["svg", "g", "rect", "line", "text", "path", "title", "circle"].includes(tag);
+  const n = svg ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") n.setAttribute("class", v);
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (k === "text") n.textContent = v;
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) n.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return n;
+}
+const $ = (s) => document.querySelector(s);
+const inrFmt = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
+const inr = (v) => inrFmt.format(Math.round(v || 0));
+function lakh(v) {
+  const a = Math.abs(v);
+  if (a >= 1e7) return "₹" + (v / 1e7).toFixed(2) + " Cr";
+  if (a >= 1e5) return "₹" + (v / 1e5).toFixed(2) + " L";
+  return inr(v);
+}
+function ago(iso) {
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  return new Date(iso).toLocaleDateString("en-IN");
+}
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
+};
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || "GET", credentials: "same-origin", headers: { "X-Requested-With": "agentlayer", "X-UI-Lang": uiLang() } };
+  if (opts.body !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
+  const r = await fetch(path, init);
+  if (r.status === 401 && path !== "/api/login") { S.me = null; render(); throw new Error("please sign in"); }
+  if (r.status === 204) return null;
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+function q(params) { return new URLSearchParams(Object.fromEntries(Object.entries(params).filter(([, v]) => v))).toString(); }
+
+function table(columns, rows, numeric) {
+  return el("div", { class: "scroll" }, el("table", { class: "tbl" },
+    el("thead", {}, el("tr", {}, columns.map((c, i) => el("th", { class: numeric && numeric[i] ? "num" : null, scope: "col" }, c)))),
+    el("tbody", {}, rows.map((r) => el("tr", {}, r.map((c, i) => el("td", { class: numeric && numeric[i] ? "num" : null }, c)))))));
+}
+
+// ---------- theme ----------
+function applyTheme() { const t = store.get("theme"); if (t) document.documentElement.setAttribute("data-theme", t); }
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next); store.set("theme", next);
+}
+
+// ---------- tooltip ----------
+const tip = () => $("#tooltip");
+function showTip(e, lines) {
+  const t = tip(); t.replaceChildren(...lines.map((l, i) => el("div", {}, i === 0 ? el("b", {}, l) : l))); t.hidden = false;
+  const x = Math.min(e.clientX + 14, innerWidth - t.offsetWidth - 8), y = Math.max(8, e.clientY - t.offsetHeight - 10);
+  t.style.left = x + "px"; t.style.top = y + "px";
+}
+function hideTip() { tip().hidden = true; }
+
+// ---------- charts (inline SVG) ----------
+// compact axis ticks: ₹0, ₹5L, ₹12.5L, ₹1.2Cr
+function tick(v) {
+  const t = (x) => String(+x.toFixed(1));
+  if (v >= 1e7) return "₹" + t(v / 1e7) + "Cr";
+  if (v >= 1e5) return "₹" + t(v / 1e5) + "L";
+  if (v >= 1e3) return "₹" + t(v / 1e3) + "k";
+  return "₹" + Math.round(v);
+}
+function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p; return 10 * p; }
+
+function barPath(x, y, w, h) { // 4px rounded top, square at the baseline
+  const r = Math.min(4, w / 2, h);
+  return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
+}
+
+function groupedBars(data, series) {
+  const W = 640, H = 240, L = 54, R = 8, T = 8, B = 26, ih = H - T - B, iw = W - L - R;
+  const max = niceMax(Math.max(1, ...data.flatMap((d) => series.map((s) => d[s.key]))));
+  const g = el("g", {});
+  for (let i = 0; i <= 4; i++) {
+    const y = T + ih - (ih * i) / 4;
+    g.append(el("line", { class: i === 0 ? "baseline" : "gridline", x1: L, x2: W - R, y1: y, y2: y }));
+    g.append(el("text", { x: L - 8, y: y + 4, "text-anchor": "end" }, tick((max * i) / 4)));
+  }
+  const band = iw / data.length, gap = 2, bw = Math.min(26, (band * 0.62 - gap) / series.length);
+  data.forEach((d, i) => {
+    const cx = L + band * i + band / 2, x0 = cx - (bw * series.length + gap * (series.length - 1)) / 2;
+    series.forEach((s, j) => {
+      const h = (d[s.key] / max) * ih, x = x0 + j * (bw + gap);
+      g.append(el("path", { class: "bar", d: barPath(x, T + ih - h, bw, Math.max(h, 0)), fill: `var(${s.color})` }));
+    });
+    const hit = el("rect", { class: "hit", x: L + band * i, y: T, width: band, height: ih });
+    hit.addEventListener("mousemove", (e) => showTip(e, [d.month, ...series.map((s) => `${s.label}: ${inr(d[s.key])}`)]));
+    hit.addEventListener("mouseleave", hideTip);
+    g.append(hit);
+    g.append(el("text", { x: cx, y: H - 8, "text-anchor": "middle" }, d.month));
+  });
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": series.map((s) => s.label).join(" and ") + " by month" }, g);
+  return svg;
+}
+
+function singleBars(labels, values, color) {
+  const W = 420, H = 200, L = 54, R = 8, T = 8, B = 26, ih = H - T - B, iw = W - L - R;
+  const max = niceMax(Math.max(1, ...values));
+  const g = el("g", {});
+  for (let i = 0; i <= 4; i++) {
+    const y = T + ih - (ih * i) / 4;
+    g.append(el("line", { class: i === 0 ? "baseline" : "gridline", x1: L, x2: W - R, y1: y, y2: y }));
+    g.append(el("text", { x: L - 8, y: y + 4, "text-anchor": "end" }, tick((max * i) / 4)));
+  }
+  const band = iw / values.length, bw = Math.min(44, band * 0.6);
+  values.forEach((v, i) => {
+    const h = (v / max) * ih, x = L + band * i + (band - bw) / 2;
+    g.append(el("path", { class: "bar", d: barPath(x, T + ih - h, bw, Math.max(h, 0)), fill: `var(${color})` }));
+    if (v > 0) g.append(el("text", { x: x + bw / 2, y: T + ih - h - 5, "text-anchor": "middle", }, lakh(v)));
+    const hit = el("rect", { class: "hit", x: L + band * i, y: T, width: band, height: ih });
+    hit.addEventListener("mousemove", (e) => showTip(e, [labels[i] + " days", inr(v)]));
+    hit.addEventListener("mouseleave", hideTip);
+    g.append(hit);
+    g.append(el("text", { x: L + band * i + band / 2, y: H - 8, "text-anchor": "middle" }, labels[i]));
+  });
+  return el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Receivables by age" }, g);
+}
+
+// chart card with a "Table" toggle (accessibility + light-mode contrast relief)
+function chartCard(title, chartFn, tableFn, legend) {
+  let asTable = false;
+  const body = el("div", { class: "chart" });
+  const btn = el("button", { class: "btn sm", onclick: () => { asTable = !asTable; draw(); } }, "Table");
+  function draw() { btn.textContent = asTable ? "Chart" : "Table"; body.replaceChildren(asTable ? tableFn() : chartFn()); }
+  draw();
+  return el("div", { class: "card" }, el("h2", {}, el("span", { class: "grow" }, title), btn), legend || null, body);
+}
+
+// ---------- login ----------
+function loginView() {
+  const err = el("div", { class: "note bad", hidden: true });
+  const email = el("input", { type: "email", placeholder: "Email", autocomplete: "username", required: true });
+  const pw = el("input", { type: "password", placeholder: "Password", autocomplete: "current-password", required: true });
+  async function submit(e) {
+    e && e.preventDefault(); err.hidden = true;
+    try {
+      const r = await api("/api/login", { method: "POST", body: { email: email.value, password: pw.value } });
+      if (r.mfa_required) {
+        const code = el("input", { type: "text", inputmode: "numeric", autocomplete: "one-time-code", placeholder: "6-digit code", maxlength: 6 });
+        const form = e.target.closest ? e.target.closest(".card") : $(".login .card");
+        $(".login form").replaceWith(el("form", { onsubmit: async (ev) => { ev.preventDefault();
+          try { await api("/api/login/mfa", { method: "POST", body: { token: r.mfa_token, code: code.value } }); await boot(); } catch (x2) { err.textContent = x2.message; err.hidden = false; } } },
+          el("p", {}, "Enter the code from your authenticator app."), code, err, el("button", { class: "btn primary", type: "submit" }, "Verify")));
+        code.focus();
+        return;
+      }
+      await boot();
+    } catch (x) { err.textContent = x.message; err.hidden = false; }
+  }
+  const demo = (e, p) => el("button", { class: "btn sm", type: "button", onclick: () => { email.value = e; pw.value = p; submit(); } }, e.split("@")[0]);
+  return el("div", { class: "login" }, el("div", { class: "card" },
+    el("div", { class: "row" }, el("div", { class: "brand grow" }, "Agent", el("span", {}, "Layer")), langSelect()),
+    el("p", { class: "muted" }, "Your Tally books, answered."),
+    el("form", { onsubmit: submit }, email, pw, err, el("button", { class: "btn primary", type: "submit" }, "Sign in")),
+    el("div", { class: "demo muted" }, "Demo accounts: ", demo("rahul@acme.test", "demo-owner-pass"), demo("priya@acme.test", "demo-accountant-pass"),
+      el("div", {}, "Rahul is the owner (approves entries); Priya is the accountant (drafts them)."))));
+}
+
+// ---------- shell ----------
+const PAGES = [["dashboard", "Dashboard"], ["ask", "Ask"], ["cfo", "CFO desk"], ["reports", "Reports"], ["entries", "Entries"], ["bankrec", "Bank reco"],
+  ["quotes", "Quotes"], ["packs", "Packs"], ["reminders", "Reminders"], ["audit", "Audit trail"], ["usage", "AI usage"], ["settings", "Settings"]];
+
+function shell(content) {
+  const showUsage = S.me.settings.show_cost && S.me.role === "owner";
+  const pending = S.dashboard ? S.dashboard.pending_drafts : 0;
+  const nav = el("nav", { class: "nav", "aria-label": "Main" }, PAGES.filter(([k]) => k !== "usage" || showUsage)
+    .filter(([k]) => !["reminders", "audit", "cfo", "bankrec", "quotes", "packs"].includes(k) || S.me.role !== "viewer")
+    .map(([k, label]) => el("a", { href: "#/" + k, class: S.page === k ? "active" : null, "aria-current": S.page === k ? "page" : null },
+      label, k === "entries" && pending ? el("span", { class: "badge-count" }, pending) : null)));
+  const sel = el("select", { "aria-label": "Company", onchange: (e) => { S.company = e.target.value; store.set("company", S.company); S.dashboard = null; S.ledgers = null; render(); } },
+    S.me.companies.map((c) => el("option", { value: c.guid, selected: c.guid === S.company }, c.name)));
+  const co = S.me.companies.find((c) => c.guid === S.company);
+  return el("div", { class: "shell" },
+    el("aside", { class: "side" }, el("div", { class: "brand" }, "Agent", el("span", {}, "Layer")), nav,
+      el("div", { class: "side-foot" },
+        el("div", { class: "small" }, S.me.name, el("span", { class: "muted" }, " · " + S.me.role)),
+        el("div", { class: "row" },
+          el("button", { class: "btn sm", onclick: toggleTheme, "aria-label": "Toggle dark mode" }, "Theme"),
+          el("button", { class: "btn sm", onclick: async () => { await api("/api/logout", { method: "POST" }); S.me = null; render(); } }, "Sign out")))),
+    el("main", { class: "main" },
+      el("div", { class: "topbar" }, el("h1", {}, PAGES.find(([k]) => k === S.page)[1]), langSelect(), sel,
+        co ? el("span", { class: "sync" }, el("i", { class: "dot", "aria-hidden": "true" }), "Synced from Tally " + ago(S.dashboard ? S.dashboard.last_sync : co.last_sync)) : null),
+      content));
+}
+
+// ---------- dashboard ----------
+async function dashboardView() {
+  const d = S.dashboard = await api("/api/dashboard?" + q({ company: S.company }));
+  const p = d.position, pnl = d.pnl;
+  const kpi = (label, value, sub) => el("div", { class: "card kpi" }, el("div", { class: "label" }, label), el("div", { class: "value" }, value), el("div", { class: "sub" }, sub));
+  const series = [{ key: "sales", label: "Sales", color: "--series-1" }, { key: "purchases", label: "Purchases", color: "--series-2" }];
+  const legend = el("div", { class: "legend" }, el("span", {}, el("i", { class: "s1" }), "Sales"), el("span", {}, el("i", { class: "s2" }), "Purchases"));
+  const buckets = ["0–30", "31–60", "61–90", "90+"];
+  return el("div", {},
+    el("div", { class: "grid kpis" },
+      kpi("Bank & cash", inr(p.bank_and_cash), (p.bank_accounts || []).map((a) => a.name).join(", ")),
+      kpi("Customers owe you", inr(p.receivables), d.ageing.buckets[3] > 0 ? inr(d.ageing.buckets[3]) + " over 90 days" : "none over 90 days"),
+      kpi("You owe suppliers", inr(p.payables), "as of today"),
+      kpi("Sales (FY to date)", inr(pnl.sales), "Net profit " + inr(pnl.net_profit) + " · " + pnl.net_margin_pct + "%")),
+    el("div", { class: "grid two" },
+      chartCard("Sales vs purchases by month", () => groupedBars(d.monthly, series),
+        () => table(["Month", "Sales", "Purchases", "Expenses"], d.monthly.map((m) => [m.month, inr(m.sales), inr(m.purchases), inr(m.expenses)]), [0, 1, 1, 1]), legend),
+      chartCard("Receivables by age (days)", () => singleBars(buckets, d.ageing.buckets, "--series-1"),
+        () => table(["Age", "Amount"], buckets.map((b, i) => [b + " days", inr(d.ageing.buckets[i])]), [0, 1]))),
+    el("div", { class: "grid two" },
+      el("div", { class: "card" }, el("h2", {}, "Recent entries"),
+        table(["Date", "Type", "Party / narration", "Amount"], d.recent.map((v) => [v.date, v.type, v.party || v.narration, inr(v.amount)]), [0, 0, 0, 1])),
+      el("div", { class: "card" }, el("h2", {}, el("span", { class: "grow" }, "Largest dues"), el("a", { href: "#/reminders", class: "small" }, "Send reminders →")),
+        table(["Customer", "Outstanding", "Oldest"], d.ageing.top.map((x) => [x.party, inr(x.outstanding), x.oldest_days + " d"]), [0, 1, 1]))));
+}
+
+// ---------- ask ----------
+// Suggested questions follow the language the user picks.
+const LANGS = [["en", "English"], ["hi", "हिन्दी"], ["ta", "தமிழ்"]];
+const SUGGEST = {
+  en: ["Who owes us money?", "Bank balance", "Sales this month", "Profit this year", "Top customers", "Expenses last month",
+    "Statement of Sharma Traders", "Why did profit change between September and October, and what should I watch?"],
+  hi: ["कितना बकाया है?", "बैंक में कितना पैसा है?", "इस महीने की बिक्री कितनी है?", "इस साल मुनाफ़ा कितना हुआ?", "टॉप ग्राहक कौन हैं?",
+    "पिछले महीने का खर्च कितना था?", "Sharma Traders का खाता दिखाओ", "सितंबर और अक्टूबर के बीच मुनाफ़ा क्यों बदला, और मुझे किस पर ध्यान देना चाहिए?"],
+  ta: ["எவ்வளவு பாக்கி இருக்கு?", "வங்கியில் எவ்வளவு பணம் உள்ளது?", "இந்த மாதம் விற்பனை எவ்வளவு?", "இந்த ஆண்டு லாபம் என்ன?", "முன்னணி வாடிக்கையாளர்கள் யார்?",
+    "கடந்த மாதம் செலவு எவ்வளவு?", "Sharma Traders கணக்கைக் காட்டு", "செப்டம்பர், அக்டோபர் இடையே லாபம் ஏன் மாறியது? எதைக் கவனிக்க வேண்டும்?"],
+};
+const PLACEHOLDER = { en: "Ask about your books…", hi: "अपने खातों के बारे में पूछें… (हिन्दी या Hinglish)", ta: "உங்கள் கணக்குகள் பற்றிக் கேளுங்கள்… (தமிழ் அல்லது Tanglish)" };
+function lang() { const l = store.get("lang"); return SUGGEST[l] ? l : uiLang(); }
+function langSelect() {
+  return el("select", { class: "no-tr", "aria-label": "Language", onchange: (e) => { setUILang(e.target.value); location.reload(); } },
+    UI_LANGS.map(([k, l]) => el("option", { value: k, selected: uiLang() === k }, l)));
+}
+const TIER = { rules: ["Instant · from your books", ""], cache: ["Instant · cached", ""], classifier: ["Smart match", ""], agent: ["AI analysis", "agent"], none: ["", ""] };
+
+// Renders **bold** from AI answers safely: text nodes only, never HTML.
+function richText(t) {
+  return String(t || "").split(/(\*\*[^*\n]+\*\*)/g).filter(Boolean)
+    .map((part) => part.startsWith("**") && part.endsWith("**") ? el("strong", {}, part.slice(2, -2)) : part);
+}
+
+function answerView(a) {
+  const kids = [];
+  if (a.notice === "ai_unavailable") kids.push(el("div", { class: "note warn" }, "AI analysis is unavailable right now, so this is the closest standard answer."));
+  if (a.notice === "budget") kids.push(el("div", { class: "note warn" }, "This month's AI analysis limit is reached; standard answers still work."));
+  kids.push(el("div", { class: "text" }, richText(a.text)));
+  if (a.table && a.table.rows.length) kids.push(el("div", { class: "card", }, table(a.table.columns, a.table.rows, a.table.numeric)));
+  if (a.actions) kids.push(el("div", { class: "row" }, a.actions.map((x) => el("button", { class: "btn sm", onclick: () => {
+    if (x.kind === "draft") { S.draftText = x.value; location.hash = "#/entries"; } else location.hash = "#/" + x.value; } }, x.label))));
+  const meta = el("div", { class: "meta" });
+  const [label, cls] = TIER[a.tier] || ["", ""];
+  if (label) meta.append(el("span", { class: "tier " + cls }, label));
+  if (a.verified && a.verified.checked > 0) {
+    meta.append(a.verified.unverified && a.verified.unverified.length
+      ? el("span", { class: "unverified", title: a.verified.unverified.join(", ") }, "⚠ " + a.verified.unverified.length + " figure(s) not found in reports")
+      : el("span", { class: "verified" }, "✓ " + a.verified.checked + " figure(s) match your books"));
+  }
+  if (a.cost) meta.append(el("span", {}, a.cost.usd > 0 ? `$${a.cost.usd.toFixed(4)} · ${a.cost.calls} call(s) · ${(a.cost.input_tokens + a.cost.cache_read_tokens + a.cost.cache_write_tokens).toLocaleString()} in / ${a.cost.output_tokens.toLocaleString()} out${a.cost.cache_read_tokens ? " · " + a.cost.cache_read_tokens.toLocaleString() + " cached" : ""}` : "$0 AI cost"));
+  meta.append(el("span", {}, (a.latency_ms / 1000).toFixed(2) + " s"));
+  kids.push(meta);
+  if (a.sources && a.sources.length) kids.push(el("details", {}, el("summary", {}, "Where these numbers come from"),
+    el("ul", { class: "small muted" }, a.sources.map((s) => el("li", {}, `${s.report}: ${s.detail}${s.vouchers ? ` (${s.vouchers} vouchers)` : ""}`)))));
+  return el("div", { class: "msg bot" }, kids);
+}
+
+function askView() {
+  const log = el("div", { class: "chat", "aria-live": "polite" });
+  const redraw = () => log.replaceChildren(...S.chat.map((m) => m.role === "user" ? el("div", { class: "msg user" }, m.text) : m.pending ? el("div", { class: "msg bot thinking" }, "Looking at your books…") : m.error ? el("div", { class: "msg bot note bad" }, m.error) : answerView(m.answer)));
+  const input = el("input", { type: "text", placeholder: PLACEHOLDER[lang()], maxlength: 500, "aria-label": "Question" });
+  const chips = el("div", { class: "suggest" });
+  const drawChips = () => chips.replaceChildren(...SUGGEST[lang()].map((s) => el("button", { class: "chip", onclick: () => ask(s) }, s)));
+  const langTabs = el("div", { class: "tabs", role: "tablist", "aria-label": "Language" }, LANGS.map(([k, label]) =>
+    el("button", { role: "tab", "aria-selected": String(lang() === k), class: lang() === k ? "active" : null, onclick: (e) => {
+      store.set("lang", k); store.set("rem-lang", k);
+      [...e.target.parentNode.children].forEach((b) => { b.classList.toggle("active", b === e.target); b.setAttribute("aria-selected", String(b === e.target)); });
+      input.placeholder = PLACEHOLDER[k]; drawChips(); } }, label)));
+  drawChips();
+  async function ask(text) {
+    text = text.trim(); if (!text) return;
+    const history = S.chat.filter((m) => !m.pending && !m.error).slice(-6).map((m) => ({ role: m.role, text: m.role === "user" ? m.text : m.answer.text }));
+    S.chat.push({ role: "user", text }); const slot = { role: "assistant", pending: true }; S.chat.push(slot); redraw(); input.value = "";
+    try { slot.answer = await api("/api/ask", { method: "POST", body: { company: S.company, question: text, history: [] .concat(history.length > 4 ? history.slice(-4) : history) } }); }
+    catch (e) { slot.error = e.message; }
+    slot.pending = false; redraw(); window.scrollTo(0, document.body.scrollHeight);
+  }
+  redraw();
+  if (S.askText) { const t = S.askText; S.askText = ""; setTimeout(() => ask(t)); }
+  const notice = S.me.ai_enabled ? null : el("div", { class: "note info" }, "AI is off on this server (no API key). Standard questions are answered instantly from your books; open-ended analysis needs Claude.");
+  return el("div", {}, notice, log, el("div", { class: "composer" },
+    langTabs, chips,
+    el("form", { onsubmit: (e) => { e.preventDefault(); ask(input.value); } }, input, el("button", { class: "btn primary" }, "Ask")),
+    el("div", { class: "row small muted" }, el("button", { class: "btn sm", onclick: () => { S.chat = []; redraw(); } }, "New conversation"),
+      "Answers are computed from your synced Tally data; AI only explains them.")));
+}
+
+// ---------- reports ----------
+async function reportsView() {
+  const today = S.me.today, fyStart = today.slice(0, 4) - (today.slice(5, 7) < "04" ? 1 : 0) + "-04-01";
+  const st = { tab: store.get("report-tab") || "pnl", from: fyStart, to: today, ledger: "" };
+  if (!S.ledgers) S.ledgers = await api("/api/ledgers?" + q({ company: S.company }));
+  const out = el("div", {});
+  const from = el("input", { type: "date", value: st.from, "aria-label": "From" }), to = el("input", { type: "date", value: st.to, "aria-label": "To" });
+  const ledgerSel = el("select", { "aria-label": "Ledger" }, el("option", { value: "" }, "Choose a ledger…"), S.ledgers.map((l) => el("option", { value: l.name }, `${l.name} (${l.group})`)));
+  const tabs = el("div", { class: "tabs", role: "tablist" });
+  const fromLbl = el("span", {}, "From"), toLbl = el("span", {}, "to");
+  const TABS = [["pnl", "Profit & loss"], ["balance-sheet", "Balance sheet"], ["trial-balance", "Trial balance"], ["cash-flow", "Cash flow"],
+    ["receivables", "Receivables"], ["payables", "Payables"], ["gst", "GST"], ["stock", "Stock"], ["register", "Registers"],
+    ["daybook", "Day book"], ["ledger", "Ledger statement"], ["expenses", "Expenses"]];
+  const typeSel = el("select", { "aria-label": "Voucher type" }, ["Sales", "Purchase", "Receipt", "Payment"].map((t) => el("option", { value: t }, t + " register")));
+  typeSel.addEventListener("change", () => load());
+  async function load() {
+    st.from = from.value; st.to = to.value; st.ledger = ledgerSel.value; store.set("report-tab", st.tab);
+    tabs.replaceChildren(...TABS.map(([k, l]) => el("button", { role: "tab", "aria-selected": String(st.tab === k), class: st.tab === k ? "active" : null, onclick: () => { st.tab = k; load(); } }, l)));
+    ledgerSel.hidden = st.tab !== "ledger"; typeSel.hidden = st.tab !== "register";
+    const asOf = ["balance-sheet", "trial-balance", "stock", "receivables", "payables"].includes(st.tab);
+    from.hidden = fromLbl.hidden = asOf; toLbl.textContent = asOf ? "As of" : "to";
+    if (st.tab === "ledger" && !st.ledger) { out.replaceChildren(el("p", { class: "muted" }, "Pick a ledger to see its statement.")); return; }
+    out.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+    try {
+      const r = await api(`/api/reports/${st.tab}?` + q({ company: S.company, from: st.from, to: st.to, ledger: st.ledger, type: typeSel.value }));
+      out.replaceChildren(renderReport(st.tab, r.data), el("p", { class: "small muted" }, `Source: ${r.source.report} — ${r.source.detail}`));
+    } catch (e) { out.replaceChildren(el("div", { class: "note bad" }, e.message)); }
+  }
+  from.addEventListener("change", load); to.addEventListener("change", load); ledgerSel.addEventListener("change", load);
+  const csv = el("a", { class: "btn sm", href: "/api/export/receivables.csv?" + q({ company: S.company }), download: "" }, "Export receivables CSV");
+  setTimeout(load);
+  return el("div", {}, tabs, el("div", { class: "row card" }, fromLbl, from, toLbl, to, ledgerSel, typeSel, el("span", { class: "grow" }), csv), el("div", { class: "card", }, out));
+}
+
+function renderReport(tab, d) {
+  const dr = (v) => (v < 0 ? inr(-v) + " Cr" : inr(v) + " Dr");
+  switch (tab) {
+    case "pnl": return el("div", {}, table(["", "Amount"], [["Sales", inr(d.sales)], ["Purchases", inr(d.purchases)], ["Direct expenses", inr(d.direct_expenses)],
+      ["Gross profit", inr(d.gross_profit)], ["Other income", inr(d.other_income)], ["Indirect expenses", inr(d.indirect_expenses)],
+      ["Net profit", inr(d.net_profit) + " (" + d.net_margin_pct + "%)"]], [0, 1]), el("p", { class: "small muted" }, d.note));
+    case "receivables": case "payables":
+      return el("div", {}, el("p", {}, "Total " + inr(d.total) + " as of " + d.as_of),
+        table(["Party", "Outstanding", "0–30", "31–60", "61–90", "90+", "Oldest", "Last payment"],
+          (d.parties || []).map((x) => [x.party, inr(x.outstanding), inr(x.d0_30), inr(x.d31_60), inr(x.d61_90), inr(x.d90_plus), x.oldest_days + " d", x.last_payment || "—"]), [0, 1, 1, 1, 1, 1, 1, 0]));
+    case "daybook": return table(["Date", "Type", "No.", "Party", "Narration", "Amount"], (d || []).map((v) => [v.date, v.type, v.number, v.party, v.narration, inr(v.amount)]), [0, 0, 0, 0, 0, 1]);
+    case "ledger": return el("div", {}, el("p", {}, `${d.ledger} (${d.group}) · opening ${dr(d.opening)} · closing ${dr(d.closing)}`),
+      table(["Date", "Type", "No.", "Narration", "Debit", "Credit", "Balance"], d.rows.map((v) => [v.date, v.type, v.number, v.narration, v.debit ? inr(v.debit) : "", v.credit ? inr(v.credit) : "", dr(v.balance)]), [0, 0, 0, 0, 1, 1, 1]));
+    case "expenses": return table(["Expense head", "Amount", "Vouchers"], (d || []).map((x) => [x.name, inr(x.amount), x.vouchers]), [0, 1, 1]);
+    case "register": return table(["Date", "No.", "Party", "Narration", "Amount"], (d || []).map((v) => [v.date, v.number, v.party, v.narration, inr(v.amount)]), [0, 0, 0, 0, 1]);
+    case "trial-balance": return el("div", {}, table(["Ledger", "Group", "Debit", "Credit"],
+      [...d.rows.map((r) => [r.ledger, r.group, r.debit ? inr(r.debit) : "", r.credit ? inr(r.credit) : ""]), [el("b", {}, "Total"), "", el("b", {}, inr(d.total_debit)), el("b", {}, inr(d.total_credit))]], [0, 0, 1, 1]),
+      d.opening_difference ? el("div", { class: "note warn" }, "Difference in opening balances: " + inr(d.opening_difference)) : el("div", { class: "note good" }, "✓ Debits equal credits"));
+    case "balance-sheet": return el("div", { class: "grid two" },
+      el("div", {}, el("h2", {}, "Liabilities"), table(["", "Amount"], [...d.liabilities.map((x) => [x.group, inr(x.amount)]), [el("b", {}, "Total"), el("b", {}, inr(d.total_liabilities))]], [0, 1])),
+      el("div", {}, el("h2", {}, "Assets"), table(["", "Amount"], [...d.assets.map((x) => [x.group, inr(x.amount)]), [el("b", {}, "Total"), el("b", {}, inr(d.total_assets))]], [0, 1])),
+      d.note ? el("p", { class: "small muted" }, d.note) : null);
+    case "cash-flow": {
+      const cats = [...new Set(d.months.flatMap((m) => [...Object.keys(m.inflows), ...Object.keys(m.outflows)]))];
+      const rows = [["Opening", ...d.months.map((m) => inr(m.opening))]];
+      for (const c of cats) { if (d.months.some((m) => m.inflows[c])) rows.push(["+ " + c, ...d.months.map((m) => m.inflows[c] ? inr(m.inflows[c]) : "")]); }
+      for (const c of cats) { if (d.months.some((m) => m.outflows[c])) rows.push(["− " + c, ...d.months.map((m) => m.outflows[c] ? inr(m.outflows[c]) : "")]); }
+      rows.push([el("b", {}, "Closing"), ...d.months.map((m) => el("b", {}, inr(m.closing)))]);
+      return table(["", ...d.months.map((m) => m.month)], rows, [0, ...d.months.map(() => 1)]);
+    }
+    case "gst": return el("div", {}, table(["Month", "Taxable sales", "Output tax", "Input credit", "Net payable", "Due"],
+      d.months.map((m) => [m.month, inr(m.taxable_sales), inr(m.output_cgst + m.output_sgst + m.output_igst), inr(m.input_cgst + m.input_sgst + m.input_igst), inr(m.net_payable), m.due_date]), [0, 1, 1, 1, 1, 0]),
+      el("p", { class: "small muted" }, d.note));
+    case "stock": return el("div", {}, el("p", {}, `Stock value ${inr(d.closing_value)} · dead stock ${inr(d.dead_value)}`),
+      table(["Item", "Group", "Closing qty", "Avg cost", "Value", "Last sale", "Status"],
+        d.items.map((i) => [i.item, i.group, i.closing_qty, inr(i.avg_cost), inr(i.closing_value), i.last_sale || "never",
+          el("span", { class: "status " + (i.status === "dead" ? "failed" : i.status === "slow" ? "pending" : "posted") }, i.status === "dead" ? "✕ dead" : i.status === "slow" ? "! slow" : "✓ moving")]), [0, 0, 1, 1, 1, 0, 0]));
+  }
+  return el("div", {});
+}
+
+// ---------- CFO desk ----------
+function lineChart(weeks) {
+  const W = 640, H = 220, L = 60, R = 10, T = 10, B = 26, ih = H - T - B, iw = W - L - R;
+  const vals = weeks.map((w) => w.closing), lo = Math.min(0, ...vals), hi = niceMax(Math.max(...vals));
+  const y = (v) => T + ih - ((v - lo) / (hi - lo)) * ih, x = (i) => L + (iw * i) / (weeks.length - 1);
+  const g = el("g", {});
+  for (let i = 0; i <= 4; i++) { const v = lo + ((hi - lo) * i) / 4; g.append(el("line", { class: "gridline", x1: L, x2: W - R, y1: y(v), y2: y(v) }), el("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, tick(v))); }
+  if (lo < 0) g.append(el("line", { class: "baseline", x1: L, x2: W - R, y1: y(0), y2: y(0) }));
+  g.append(el("path", { d: vals.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join(""), fill: "none", stroke: "var(--series-1)", "stroke-width": 2 }));
+  const cross = el("line", { class: "baseline", x1: 0, x2: 0, y1: T, y2: T + ih, visibility: "hidden" });
+  g.append(cross);
+  weeks.forEach((w, i) => {
+    g.append(el("circle", { cx: x(i), cy: y(w.closing), r: 4, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2 }));
+    if (i % 2 === 0) g.append(el("text", { x: x(i), y: H - 8, "text-anchor": "middle" }, w.start));
+    const hit = el("rect", { class: "hit", x: x(i) - iw / weeks.length / 2, y: T, width: iw / weeks.length, height: ih });
+    hit.addEventListener("mousemove", (e) => { cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.setAttribute("visibility", "visible");
+      showTip(e, ["Week of " + w.start, "Closing " + inr(w.closing), "In " + inr(w.collections + w.new_sales + w.other), "Out " + inr(w.supplier_pay + w.new_purchases + w.expenses + w.gst)]); });
+    hit.addEventListener("mouseleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+    g.append(hit);
+  });
+  return el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Projected bank and cash balance by week" }, g);
+}
+
+async function cfoView() {
+  const wrap = el("div", {});
+  const parties = (S.dashboard && S.dashboard.ageing.top || []).map((p) => p.party);
+  const wi = { delay_party: "", delay_weeks: 4, extra_monthly: 0, order_amount: 0, order_collect_week: 6, early_pay_party: "", early_discount_pct: 2, skip_new_sales: false };
+  const num = (k, label, step) => el("label", { class: "small" }, label, " ", el("input", { type: "text", inputmode: "numeric", value: String(wi[k] || ""), size: 9, onchange: (e) => { wi[k] = Number(e.target.value.replace(/[^0-9.]/g, "")) || 0; } }));
+  const sel = (k, label) => el("label", { class: "small" }, label, " ", el("select", { onchange: (e) => { wi[k] = e.target.value; } }, el("option", { value: "" }, "—"), parties.map((p) => el("option", { value: p }, p))));
+  const STATUS = { good: ["✓", "posted"], warn: ["!", "pending"], bad: ["✕", "failed"] };
+  let base = null;
+  async function load(scenario) {
+    const d = await api("/api/cfo", { method: "POST", body: { company: S.company, what_if: scenario ? wi : {} } });
+    if (!scenario) base = d;
+    const f = d.forecast, wc = d.working_capital;
+    const kpi = (label, value, sub) => el("div", { class: "card kpi" }, el("div", { class: "label" }, label), el("div", { class: "value" }, value), el("div", { class: "sub" }, sub));
+    wrap.replaceChildren(
+      el("div", { class: "grid kpis" },
+        kpi("Cash today", inr(f.opening), "bank and cash"), kpi("Lowest in 13 weeks", inr(f.min_closing), "week of " + f.min_week + (scenario && base ? ` · base ${inr(base.forecast.min_closing)}` : "")),
+        kpi("Customers pay in", Math.round(wc.dso_days) + " days", "DSO"), kpi("You pay suppliers in", Math.round(wc.dpo_days) + " days", "DPO · cash cycle " + Math.round(wc.cash_cycle_days) + " d")),
+      el("div", { class: "grid two" },
+        el("div", { class: "card" }, el("h2", {}, "Three things to do this week"), el("ol", {}, d.actions.map((a) => el("li", {}, el("b", {}, a.title), el("div", { class: "small muted" }, a.detail),
+          a.kind === "collect" ? el("a", { href: "#/reminders", class: "small" }, "Send reminder →") : a.kind === "pay" ? el("button", { class: "btn sm", onclick: () => { S.draftText = `Paid ₹${Math.round(a.amount / 0.6)} to ${a.party} from HDFC`; location.hash = "#/entries"; } }, "Draft payment") : null)))),
+        el("div", { class: "card" }, el("h2", {}, "Health check"), table(["", "Check", "Value"], d.checks.map((c) => [el("span", { class: "status " + STATUS[c.status][1], title: c.detail }, STATUS[c.status][0] + " " + c.status), c.name, c.value]), [0, 0, 1]))),
+      chartCard("13-week cash forecast" + (scenario ? " (what-if)" : ""), () => lineChart(f.weeks),
+        () => table(["Week", "Collections", "New sales", "Suppliers", "New purchases", "Expenses", "GST", "Other", "Closing"],
+          f.weeks.map((w) => [w.start, inr(w.collections), inr(w.new_sales), inr(w.supplier_pay), inr(w.new_purchases), inr(w.expenses), inr(w.gst), inr(w.other), inr(w.closing)]), [0, 1, 1, 1, 1, 1, 1, 1, 1])),
+      el("details", { class: "small muted" }, el("summary", {}, "Assumptions"), el("ul", {}, f.assumptions.map((a) => el("li", {}, a)))),
+      el("div", { class: "card" }, el("h2", {}, "What if…"),
+        el("div", { class: "row" }, sel("delay_party", "Customer pays late:"), num("delay_weeks", "by weeks")),
+        el("div", { class: "row" }, num("extra_monthly", "New monthly cost ₹"), num("order_amount", "Big order ₹"), num("order_collect_week", "collected in week")),
+        el("div", { class: "row" }, sel("early_pay_party", "Offer early-pay discount to:"), num("early_discount_pct", "discount %"),
+          el("label", { class: "small" }, el("input", { type: "checkbox", onchange: (e) => { wi.skip_new_sales = e.target.checked; } }), " Stress test: no new sales")),
+        el("div", { class: "row" }, el("button", { class: "btn primary", onclick: () => load(true) }, "Run scenario"), el("button", { class: "btn", onclick: () => load(false) }, "Reset"),
+          el("button", { class: "btn", onclick: () => { S.askText = "Look at my 13-week cash forecast and health check. What are the biggest risks and what should I do?"; location.hash = "#/ask"; } }, "Ask AI to explain"))));
+  }
+  await load(false);
+  return wrap;
+}
+
+// ---------- approver key (WebCrypto, non-extractable, IndexedDB) ----------
+function idb() {
+  return new Promise((res, rej) => { const r = indexedDB.open("agentlayer", 1); r.onupgradeneeded = () => r.result.createObjectStore("keys"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+}
+async function idbGet(k) { const db = await idb(); return new Promise((res, rej) => { const r = db.transaction("keys").objectStore("keys").get(k); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
+async function idbPut(k, v) { const db = await idb(); return new Promise((res, rej) => { const t = db.transaction("keys", "readwrite"); t.objectStore("keys").put(v, k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); }
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+
+async function ensureKey() {
+  let kp = await idbGet(S.me.user_id);
+  if (kp) return kp;
+  if (S.me.has_key) throw new Error("Your approval key was created in another browser. Approve from that browser, or ask an administrator to rotate it.");
+  kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]); // private key can never be exported
+  const spki = await crypto.subtle.exportKey("spki", kp.publicKey);
+  await api("/api/keys", { method: "POST", body: { spki: b64(spki) } });
+  await idbPut(S.me.user_id, kp);
+  S.me.has_key = true;
+  return kp;
+}
+
+// ---------- entries ----------
+async function entriesView() {
+  const wrap = el("div", {});
+  const text = el("textarea", { placeholder: "e.g. Paid ₹12,500 to Om Logistics from HDFC  ·  Received 1.2 lakh from Sharma Traders  ·  Electricity bill 8,400 paid yesterday", maxlength: 500, "aria-label": "Describe the entry" });
+  text.value = S.draftText || ""; S.draftText = "";
+  const preview = el("div", {});
+  const list = el("div", {});
+  const canDraft = S.me.role !== "viewer";
+
+  async function doPreview() {
+    preview.replaceChildren(el("p", { class: "muted" }, "Reading…"));
+    try {
+      const pv = await api("/api/drafts/preview", { method: "POST", body: { company: S.company, text: text.value } });
+      const v = pv.voucher, kids = [];
+      pv.errors.forEach((e) => kids.push(el("div", { class: "note bad" }, e)));
+      pv.warnings.forEach((w) => kids.push(el("div", { class: "note warn" }, "⚠ " + w)));
+      if (v && v.entries) {
+        kids.unshift(el("div", { class: "row" }, el("b", {}, v.type), el("span", { class: "muted" }, v.date), v.party ? el("span", {}, "· " + v.party) : null,
+          el("span", { class: "muted small" }, pv.method === "ai" ? "· read by AI" : "· read by rules"),
+          pv.cost ? el("span", { class: "muted small" }, `· $${pv.cost.usd.toFixed(5)}`) : null));
+        kids.push(voucherTable(v));
+        kids.push(el("div", { class: "row" }, el("button", { class: "btn primary", disabled: pv.errors.length > 0, onclick: async (e) => {
+          e.target.disabled = true;
+          try { await api("/api/drafts", { method: "POST", body: { company: S.company, text: text.value, method: pv.method, voucher: v } }); preview.replaceChildren(el("div", { class: "note good" }, "Sent for approval. Nothing reaches Tally until an owner signs it.")); text.value = ""; loadList(); }
+          catch (x) { preview.append(el("div", { class: "note bad" }, x.message)); e.target.disabled = false; }
+        } }, "Submit for approval")));
+      }
+      preview.replaceChildren(el("div", { class: "card" }, kids));
+    } catch (e) { preview.replaceChildren(el("div", { class: "note bad" }, e.message)); }
+  }
+
+  let timer = null;
+  async function loadList() {
+    const ds = await api("/api/drafts?" + q({ company: S.company }));
+    list.replaceChildren(ds.length ? el("div", { class: "grid" }, ds.map(draftCard)) : el("p", { class: "muted" }, "No entries yet."));
+    clearTimeout(timer);
+    if (ds.some((d) => d.status === "approved") && S.page === "entries") timer = setTimeout(loadList, 3000); // watch the connector post it
+  }
+  function draftCard(d) {
+    const mine = d.created_by_id === S.me.user_id;
+    const actions = el("div", { class: "row" });
+    if (d.status === "pending" && S.me.role === "owner" && !mine) {
+      actions.append(el("button", { class: "btn primary sm", onclick: () => approve(d) }, "Review & approve"),
+        el("button", { class: "btn sm danger", onclick: async () => { await api(`/api/drafts/${d.id}/reject`, { method: "POST" }); loadList(); } }, "Reject"));
+    } else if (d.status === "pending") actions.append(el("span", { class: "small muted" }, mine && S.me.role === "owner" ? "You drafted this, so another owner must approve it." : "Waiting for an owner to approve."));
+    const by = `Drafted by ${d.created_by} ${ago(d.created_at)}` + (d.approved_by ? ` · approved by ${d.approved_by}` : "") + (d.posted_at ? ` · ${d.status} ${ago(d.posted_at)}` : "");
+    return el("div", { class: "card" },
+      el("div", { class: "row" }, el("span", { class: "status " + d.status }, d.status === "approved" ? "approved · posting…" : d.status),
+        el("b", {}, `${d.voucher.type} ${inr(d.voucher.entries.reduce((s, e) => s + (e.amount > 0 ? e.amount : 0), 0))}`),
+        el("span", { class: "muted" }, d.voucher.date), el("span", { class: "grow" }), actions),
+      el("div", { class: "small muted" }, "“" + d.source_text + "”"), voucherTable(d.voucher),
+      d.tally_result ? el("div", { class: "note " + (d.status === "posted" ? "good" : "bad") }, "Tally: " + d.tally_result) : null,
+      el("div", { class: "small muted" }, by));
+  }
+  async function approve(d) {
+    try {
+      const kp = await ensureKey();
+      const { payload } = await api(`/api/drafts/${d.id}/payload`, { method: "POST" });
+      const p = JSON.parse(payload); // the review shows exactly the bytes being signed
+      const ok = await confirmModal(el("div", {},
+        el("h2", {}, "Approve and sign this entry?"),
+        el("p", {}, `${p.voucher.type} on ${p.voucher.date} in `, el("b", {}, p.company_name)),
+        voucherTable(p.voucher),
+        el("p", { class: "small muted" }, `Narration: ${p.voucher.narration}`),
+        el("p", { class: "small muted" }, `Signed with your device key ${p.key_id}. Valid until ${new Date(p.expires_at).toLocaleString("en-IN")}. The Tally PC checks this signature before posting.`)));
+      if (!ok) return;
+      const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kp.privateKey, new TextEncoder().encode(payload));
+      await api(`/api/drafts/${d.id}/approve`, { method: "POST", body: { signature: b64(sig) } });
+      loadList();
+    } catch (e) { alertModal(e.message); }
+  }
+  const billOut = el("div", {});
+  const billInput = el("input", { type: "file", accept: "image/jpeg,image/png,image/webp,application/pdf", multiple: true, "aria-label": "Bill files" });
+  async function readBills() {
+    if (!billInput.files.length) return;
+    if (billInput.files.length > 5) { billOut.replaceChildren(el("div", { class: "note bad" }, "Choose up to 5 bills.")); return; }
+    const fd = new FormData(); fd.append("company", S.company); for (const f of billInput.files) fd.append("files", f);
+    billOut.replaceChildren(el("p", { class: "muted" }, "Reading " + billInput.files.length + " bill(s)…"));
+    try {
+      const r = await fetch("/api/bills/extract", { method: "POST", body: fd, credentials: "same-origin", headers: { "X-Requested-With": "agentlayer" } });
+      const res = await r.json(); if (!r.ok) throw new Error(res.error || "upload failed");
+      billOut.replaceChildren(...res.map((pv) => {
+        const x = pv.extract, kids = [el("div", { class: "row" }, el("b", {}, pv.file), x ? el("span", { class: "muted small" }, `${x.vendor_name} · Inv ${x.invoice_number} · ${x.invoice_date} · total ${inr(x.total)}`) : null,
+          pv.cost ? el("span", { class: "muted small" }, `· $${pv.cost.usd.toFixed(4)}`) : null)];
+        pv.errors.forEach((e) => kids.push(el("div", { class: "note bad" }, e)));
+        pv.warnings.forEach((w) => kids.push(el("div", { class: "note warn" }, "⚠ " + w)));
+        if (pv.voucher && pv.voucher.entries && pv.voucher.entries.length) {
+          kids.push(voucherTable(pv.voucher));
+          kids.push(el("button", { class: "btn primary", disabled: pv.errors.length > 0, onclick: async (e) => { e.target.disabled = true;
+            try { await api("/api/drafts", { method: "POST", body: { company: S.company, text: pv.voucher.narration, method: "ai", voucher: pv.voucher } }); e.target.replaceWith(el("span", { class: "note good" }, "Sent for approval")); loadList(); }
+            catch (x2) { e.target.disabled = false; alertModal(x2.message); } } }, "Submit purchase for approval"));
+        }
+        return el("div", { class: "card" }, kids);
+      }));
+    } catch (e) { billOut.replaceChildren(el("div", { class: "note bad" }, e.message)); }
+  }
+  await loadList();
+  wrap.append(canDraft ? el("div", { class: "card" }, el("h2", {}, "Upload supplier bills"), el("div", { class: "row" }, billInput,
+      el("button", { class: "btn primary", onclick: readBills }, "Read bills"), el("span", { class: "small muted" }, "Photos or PDFs, up to 5 × 10 MB. AI reads them; GST maths is double-checked; files aren't stored.")), billOut) : null,
+    canDraft ? el("div", { class: "card" }, el("h2", {}, "Draft an entry"), text,
+    el("div", { class: "row" }, el("button", { class: "btn primary", onclick: doPreview }, "Preview"),
+      el("span", { class: "small muted" }, "Payments and receipts. You review it, an owner approves it, then it posts to Tally.")), preview) : null,
+    el("h2", {}, "Entries"), list);
+  if (text.value) setTimeout(doPreview);
+  return wrap;
+}
+
+function voucherTable(v) {
+  return table(["Ledger", "Debit", "Credit"], v.entries.map((e) => [e.ledger, e.amount < 0 ? inr(-e.amount) : "", e.amount > 0 ? inr(e.amount) : ""]), [0, 1, 1]);
+}
+
+function confirmModal(body) {
+  return new Promise((res) => {
+    const close = (v) => { bg.remove(); res(v); };
+    const ok = el("button", { class: "btn primary", onclick: () => close(true) }, "Sign & approve");
+    const bg = el("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) close(false); } },
+      el("div", { class: "card modal", role: "dialog", "aria-modal": "true" }, body, el("div", { class: "row" }, ok, el("button", { class: "btn", onclick: () => close(false) }, "Cancel"))));
+    document.body.append(bg); ok.focus();
+  });
+}
+function alertModal(msg) {
+  const bg = el("div", { class: "modal-bg", onclick: () => bg.remove() }, el("div", { class: "card modal" }, el("div", { class: "note bad" }, msg), el("button", { class: "btn" }, "OK")));
+  document.body.append(bg);
+}
+
+// ---------- reminders ----------
+async function remindersView() {
+  const d = await api("/api/reminders?" + q({ company: S.company }));
+  let rl = store.get("rem-lang") || lang();
+  const msg = (p) => (rl === "hi" ? p.message_hi : rl === "ta" ? p.message_ta : p.message_en);
+  const link = (p) => (rl === "hi" ? p.link_hi : rl === "ta" ? p.link_ta : p.link_en);
+  const preview = el("p", {});
+  const shares = {};
+  const body = el("div", {});
+  function draw() {
+    if (d.parties[0]) preview.textContent = msg(d.parties[0]);
+    body.replaceChildren(table(["Customer", "Outstanding", "Overdue (30+ d)", "Oldest", "Last payment", ""],
+      d.parties.map((p) => [p.party, inr(p.outstanding), inr(p.overdue), p.oldest_days + " d", p.last_payment || "—",
+        el("div", { class: "row" },
+          el("a", { class: "btn sm primary", href: link(p), target: "_blank", rel: "noopener noreferrer" }, "WhatsApp"),
+          p.email ? el("a", { class: "btn sm", href: `mailto:${encodeURIComponent(p.email)}?subject=${encodeURIComponent("Payment reminder — " + inr(p.outstanding))}&body=${encodeURIComponent(msg(p) + (shares[p.party] ? "\n\nYour statement: " + shares[p.party] : ""))}` }, "Email") : null,
+          el("button", { class: "btn sm", onclick: async (e) => { try { const r = await api("/api/share", { method: "POST", body: { company: S.company, party: p.party, days: 7 } });
+            shares[p.party] = r.url; await navigator.clipboard.writeText(r.url).catch(() => {}); e.target.textContent = "Link copied (7 days)"; } catch (x) { e.target.textContent = x.message; } } }, "Share statement"),
+          el("button", { class: "btn sm", onclick: async (e) => { try { await navigator.clipboard.writeText(msg(p)); e.target.textContent = "Copied"; } catch { e.target.textContent = "Copy failed"; } } }, "Copy"))]),
+      [0, 1, 1, 1, 0, 0]));
+  }
+  draw();
+  const toggle = el("div", { class: "tabs" }, LANGS.map(([k, l]) => el("button", { class: rl === k ? "active" : null, onclick: (e) => { rl = k; store.set("rem-lang", k); [...e.target.parentNode.children].forEach((b) => b.classList.toggle("active", b === e.target)); draw(); } }, l)));
+  return el("div", {}, el("div", { class: "note info" }, `${d.parties.length} customers owe ${inr(d.total)} as of ${d.as_of}. "WhatsApp" opens your own WhatsApp with the message ready; you choose the contact and press send. Nothing is sent automatically.`),
+    toggle, el("div", { class: "card" }, body),
+    d.parties[0] ? el("div", { class: "card" }, el("h2", {}, "Message preview"), preview) : null);
+}
+
+// ---------- audit ----------
+async function auditView() {
+  const d = await api("/api/audit");
+  const LABEL = { login: "Signed in", login_failed: "Failed sign-in", draft_created: "Drafted entry", draft_approved: "Approved & signed", draft_rejected: "Rejected", draft_posted: "Posted to Tally", draft_failed: "Tally refused", approver_key_registered: "Registered approval key" };
+  return el("div", { class: "grid" },
+    el("div", { class: "card" }, el("h2", {}, "Activity"), table(["When", "Who", "What", "Details"],
+      d.events.map((e) => [new Date(e.at).toLocaleString("en-IN"), e.actor, LABEL[e.action] || e.action, Object.entries(e.detail || {}).map(([k, v]) => `${k}: ${typeof v === "number" ? v.toLocaleString("en-IN") : v}`).join(" · ")]))),
+    el("div", { class: "card" }, el("h2", {}, "Sync from Tally"), table(["When", "Device", "Kind", "Records", "Accepted", "Stale", "Deleted"],
+      d.syncs.map((s) => [new Date(s.at).toLocaleString("en-IN"), s.Device, s.Kind, s.Records, s.Accepted, s.Stale, s.Tombstoned]), [0, 0, 0, 1, 1, 1, 1])));
+}
+
+// ---------- usage (only when cost display is enabled) ----------
+async function usageView() {
+  const d = await api("/api/usage");
+  const total = d.tiers.reduce((s, t) => s + t.usd, 0), answers = d.tiers.reduce((s, t) => s + t.answers, 0);
+  const free = d.tiers.filter((t) => ["rules", "cache"].includes(t.tier)).reduce((s, t) => s + t.answers, 0);
+  const NAME = { rules: "Rules (SQL + template)", cache: "Answer cache", classifier: "Haiku classifier", agent: "Opus analysis", extract: "Haiku entry reading" };
+  return el("div", {},
+    el("div", { class: "grid kpis" },
+      el("div", { class: "card kpi" }, el("div", { class: "label" }, "AI spend this month"), el("div", { class: "value" }, "$" + total.toFixed(4)), el("div", { class: "sub" }, `budget $${d.budget_usd.toFixed(2)}`)),
+      el("div", { class: "card kpi" }, el("div", { class: "label" }, "Answers"), el("div", { class: "value" }, answers), el("div", { class: "sub" }, `${free} answered with no AI call`)),
+      el("div", { class: "card kpi" }, el("div", { class: "label" }, "Avg cost per answer"), el("div", { class: "value" }, "$" + (answers ? total / answers : 0).toFixed(5)), el("div", { class: "sub" }, "estimate from token usage"))),
+    el("div", { class: "card" }, el("h2", {}, "By path"), table(["Path", "Answers", "Input tokens", "Output tokens", "Cost (USD)"],
+      d.tiers.map((t) => [NAME[t.tier] || t.tier, t.answers, t.input_tokens.toLocaleString(), t.output_tokens.toLocaleString(), "$" + t.usd.toFixed(5)]), [0, 1, 1, 1, 1])),
+    el("p", { class: "small muted" }, "Visible only because cost display is enabled for this workspace. Customers don't see this by default."));
+}
+
+// ---------- bank reconciliation (statement parsed on this device) ----------
+function parseCSV(text) {
+  const rows = []; let row = [], f = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"' && text[i + 1] === '"') { f += '"'; i++; } else if (c === '"') q = false; else f += c; }
+    else if (c === '"') q = true; else if (c === ",") { row.push(f); f = ""; } else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(f); rows.push(row); row = []; f = ""; } else f += c;
+  }
+  if (f || row.length) { row.push(f); rows.push(row); }
+  return rows.filter((r) => r.some((x) => x.trim()));
+}
+const MON = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+function parseDate(s) {
+  s = s.trim(); let m;
+  if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  if ((m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})/))) { const y = m[3].length === 2 ? "20" + m[3] : m[3]; return `${y}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`; }
+  if ((m = s.match(/^(\d{1,2})[\s\-]([A-Za-z]{3})[a-z]*[\s\-,]+(\d{2,4})/))) { const y = m[3].length === 2 ? "20" + m[3] : m[3]; return `${y}-${String(MON[m[2].toLowerCase()] || 1).padStart(2, "0")}-${m[1].padStart(2, "0")}`; }
+  return "";
+}
+const money = (s) => Number(String(s || "").replace(/[^0-9.\-]/g, "")) || 0;
+function statementLines(rows) {
+  const hi = rows.findIndex((r) => r.some((c) => /date/i.test(c)));
+  if (hi < 0) throw new Error("Couldn't find a header row with a Date column.");
+  const h = rows[hi].map((c) => c.toLowerCase());
+  const col = (re) => h.findIndex((c) => re.test(c));
+  const d = col(/date/), desc = col(/narration|description|particular|details|remarks/), dr = col(/withdraw|debit|dr\b/), cr = col(/deposit|credit|cr\b/), amt = col(/^amount/);
+  return rows.slice(hi + 1).map((r) => ({ date: parseDate(r[d] || ""), desc: (r[desc] || "").trim(),
+    amount: amt >= 0 && dr < 0 ? money(r[amt]) : money(r[cr]) - money(r[dr]) })).filter((l) => l.date && l.amount);
+}
+async function bankrecView() {
+  if (!S.ledgers) S.ledgers = await api("/api/ledgers?" + q({ company: S.company }));
+  const banks = S.ledgers.filter((l) => l.group === "Bank Accounts");
+  const bankSel = el("select", { "aria-label": "Bank ledger" }, banks.map((b) => el("option", { value: b.name }, b.name)));
+  const file = el("input", { type: "file", accept: ".csv,text/csv", "aria-label": "Bank statement CSV" });
+  const out = el("div", {});
+  async function run() {
+    if (!file.files[0]) return;
+    try {
+      const lines = statementLines(parseCSV(await file.files[0].text())); // parsed here, on your device
+      out.replaceChildren(el("p", { class: "muted" }, `Matching ${lines.length} statement lines…`));
+      const r = await api("/api/bankrec/match", { method: "POST", body: { company: S.company, bank: bankSel.value, lines } });
+      out.replaceChildren(
+        el("div", { class: "grid kpis" }, ...[["Matched", r.matched.length], ["In statement, not in books", r.only_in_statement.length], ["In books, not in statement", r.only_in_books.length]]
+          .map(([l, v]) => el("div", { class: "card kpi" }, el("div", { class: "label" }, l), el("div", { class: "value" }, v)))),
+        el("div", { class: "card" }, el("h2", {}, "In the statement but not in Tally"), r.only_in_statement.length ? table(["Date", "Description", "Amount", ""],
+          r.only_in_statement.map((u) => [u.line.date, u.line.desc, inr(u.line.amount), el("button", { class: "btn sm", onclick: () => { S.draftText = u.suggestion; location.hash = "#/entries"; } }, u.party ? "Draft entry" : "Draft (pick party)")]), [0, 0, 1, 0]) : el("p", { class: "muted" }, "Nothing missing.")),
+        el("div", { class: "card" }, el("h2", {}, "In Tally but not on the statement"), r.only_in_books.length ? table(["Date", "Type", "Narration", "Debit", "Credit"],
+          r.only_in_books.map((v) => [v.date, v.type, v.narration, v.debit ? inr(v.debit) : "", v.credit ? inr(v.credit) : ""]), [0, 0, 0, 1, 1]) : el("p", { class: "muted" }, "Everything in Tally cleared the bank.")),
+        el("details", {}, el("summary", {}, `${r.matched.length} matched lines`), table(["Statement date", "Description", "Amount", "Tally date", "Voucher"],
+          r.matched.map((m) => [m.line.date, m.line.desc, inr(m.line.amount), m.book.date, m.book.type + " " + m.book.number]), [0, 0, 1, 0, 0])));
+    } catch (e) { out.replaceChildren(el("div", { class: "note bad" }, e.message)); }
+  }
+  return el("div", {}, el("div", { class: "card" }, el("h2", {}, "Reconcile a bank statement"), el("div", { class: "row" }, bankSel, file, el("button", { class: "btn primary", onclick: run }, "Reconcile")),
+    el("p", { class: "small muted" }, "Export your statement as CSV from net banking. It is read in this browser; only dates, descriptions and amounts are sent for matching. Missing entries become drafts that an owner approves.")), out);
+}
+
+// ---------- quotations -> sales orders ----------
+async function quotesView() {
+  if (!S.ledgers) S.ledgers = await api("/api/ledgers?" + q({ company: S.company }));
+  const items = await api("/api/items?" + q({ company: S.company }));
+  const customers = S.ledgers.filter((l) => l.group === "Sundry Debtors");
+  const party = el("select", { "aria-label": "Customer" }, customers.map((c) => el("option", { value: c.name }, c.name)));
+  const gst = el("select", { "aria-label": "GST" }, [18, 12, 5, 28, 0].map((g) => el("option", { value: g }, g + "% GST")));
+  const lines = []; const body = el("tbody", {}); const totals = el("p", {});
+  const addLine = () => {
+    const it = el("select", {}, items.map((i) => el("option", { value: i.name }, `${i.name} (stock ${i.stock})`)));
+    const qty = el("input", { type: "text", inputmode: "numeric", value: "10", size: 6 }), rate = el("input", { type: "text", inputmode: "decimal", size: 9 }), disc = el("input", { type: "text", inputmode: "decimal", value: "0", size: 4 });
+    const setRate = () => { const x = items.find((i) => i.name === it.value); rate.value = x && x.rate ? x.rate : ""; calc(); };
+    [it, qty, rate, disc].forEach((x) => x.addEventListener("input", calc)); it.addEventListener("change", setRate);
+    lines.push({ it, qty, rate, disc }); body.append(el("tr", {}, el("td", {}, it), el("td", {}, qty), el("td", {}, rate), el("td", {}, disc))); setRate();
+  };
+  function calc() { const t = lines.reduce((s, l) => s + money(l.qty.value) * money(l.rate.value) * (1 - money(l.disc.value) / 100), 0); const g = t * Number(gst.value) / 100; totals.textContent = `Taxable ${inr(t)} + GST ${inr(g)} = ${inr(t + g)}`; }
+  gst.addEventListener("change", calc);
+  const list = el("div", {});
+  async function loadList() {
+    const qs = await api("/api/quotes?" + q({ company: S.company }));
+    list.replaceChildren(qs.length ? table(["No.", "Customer", "Total", "Status", ""], qs.map((x) => [x.number, x.party, inr(x.doc.total),
+      el("span", { class: "status " + (x.status === "open" ? "pending" : "posted") }, x.status),
+      el("div", { class: "row" }, el("button", { class: "btn sm", onclick: () => printQuote(x) }, "Print / PDF"),
+        x.status === "open" ? el("button", { class: "btn sm primary", onclick: async () => { try { await api(`/api/quotes/${x.id}/order`, { method: "POST" }); loadList(); alertModal("Sales order drafted. An owner approves it on the Entries page before it goes to Tally."); } catch (e) { alertModal(e.message); } } }, "Convert to sales order") : null)]), [0, 0, 1, 0, 0]) : el("p", { class: "muted" }, "No quotations yet."));
+  }
+  function printQuote(x) {
+    const co = S.me.companies.find((c) => c.guid === S.company).name, d = x.doc;
+    const w = window.open("", "_blank"); if (!w) return; w.opener = null;
+    const doc = w.document; doc.title = "Quotation " + x.number;
+    const pageEl = (t, a, ...k) => { const n = doc.createElement(t); for (const [kk, v] of Object.entries(a || {})) n.setAttribute(kk, v); n.append(...k); return n; };
+    doc.body.append(pageEl("h2", {}, co), pageEl("p", {}, `Quotation ${x.number} · ${d.date} · valid ${d.validity_days} days`), pageEl("p", {}, "To: " + d.party),
+      pageEl("table", { border: "1", cellpadding: "6", cellspacing: "0" }, pageEl("tr", {}, ...["Item", "Qty", "Rate", "Disc %", "Amount"].map((h) => pageEl("th", {}, h))),
+        ...d.lines.map((l) => pageEl("tr", {}, pageEl("td", {}, l.item), pageEl("td", {}, String(l.qty)), pageEl("td", {}, inr(l.rate)), pageEl("td", {}, String(l.discount_pct)), pageEl("td", {}, inr(l.qty * l.rate * (1 - l.discount_pct / 100)))))),
+      pageEl("p", {}, `Taxable ${inr(d.taxable)} · GST ${d.gst_pct}% ${inr(d.tax)} · Total ${inr(d.total)}`), pageEl("p", {}, d.notes || ""));
+    w.print();
+  }
+  addLine(); await loadList();
+  const notes = el("input", { type: "text", placeholder: "Notes / terms (optional)", maxlength: 300, size: 40 });
+  return el("div", {}, el("div", { class: "card" }, el("h2", {}, "New quotation"), el("div", { class: "row" }, party, gst, notes),
+    el("table", { class: "tbl" }, el("thead", {}, el("tr", {}, ["Item", "Qty", "Rate", "Disc %"].map((h) => el("th", {}, h)))), body),
+    el("div", { class: "row" }, el("button", { class: "btn sm", onclick: addLine }, "+ Line"), totals, el("span", { class: "grow" }),
+      el("button", { class: "btn primary", onclick: async () => { try {
+        await api("/api/quotes", { method: "POST", body: { company: S.company, doc: { party: party.value, gst_pct: Number(gst.value), notes: notes.value, validity_days: 15,
+          lines: lines.map((l) => ({ item: l.it.value, qty: money(l.qty.value), rate: money(l.rate.value), discount_pct: money(l.disc.value) })) } } }); loadList(); } catch (e) { alertModal(e.message); } } }, "Save quotation"))),
+    el("div", { class: "card" }, el("h2", {}, "Quotations"), list));
+}
+
+// ---------- packs ----------
+async function packsView() {
+  const month = el("input", { type: "month", value: S.me.today.slice(0, 7), "aria-label": "Month" });
+  const dl = (pack, label) => el("button", { class: "btn", onclick: () => { location.href = `/api/packs/${pack}.xlsx?` + q({ company: S.company, month: month.value, lang: uiLang() }); } }, label);
+  const checklist = el("div", {}), sched = el("div", {});
+  async function loadClose() {
+    const items = await api("/api/close?" + q({ company: S.company, month: month.value }));
+    const ST = { done: ["✓ done", "posted"], attention: ["! attention", "pending"], manual: ["○ manual", "approved"] };
+    checklist.replaceChildren(table(["", "Check", "Detail"], items.map((i) => [el("span", { class: "status " + ST[i.status][1] }, ST[i.status][0]), i.item, i.detail])));
+  }
+  async function loadSched() {
+    const d = await api("/api/schedules?" + q({ company: S.company }));
+    const pack = el("select", {}, [["mis", "MIS pack"], ["dunning", "Dunning pack"], ["close", "Close checklist"]].map(([v, l]) => el("option", { value: v }, l)));
+    const freq = el("select", {}, el("option", { value: "monthly" }, "Monthly on day"), el("option", { value: "weekly" }, "Weekly on weekday (1=Mon)"));
+    const day = el("input", { type: "text", inputmode: "numeric", value: "1", size: 3 });
+    sched.replaceChildren(
+      S.me.role === "owner" ? el("div", { class: "row" }, pack, freq, day, el("button", { class: "btn", onclick: async () => { try { await api("/api/schedules", { method: "POST", body: { company: S.company, pack: pack.value, frequency: freq.value, day: Number(day.value) } }); loadSched(); } catch (e) { alertModal(e.message); } } }, "Schedule")) : null,
+      d.schedules.length ? table(["Pack", "When", "Last run", ""], d.schedules.map((x) => [x.Pack, `${x.Frequency} · day ${x.Day}`, x.LastRun ? new Date(x.LastRun).toLocaleString("en-IN") : "not yet",
+        S.me.role === "owner" ? el("button", { class: "btn sm danger", onclick: async () => { await api(`/api/schedules/${x.ID}/delete`, { method: "POST" }); loadSched(); } }, "Remove") : ""])) : el("p", { class: "muted" }, "No schedules."),
+      d.files.length ? el("div", {}, el("h2", {}, "Generated files"), table(["File", "Created", ""], d.files.map((f) => [f.Filename, new Date(f.Created).toLocaleString("en-IN"), el("a", { href: `/api/packfiles/${f.ID}` }, "Download")]))) : null);
+  }
+  month.addEventListener("change", loadClose);
+  await Promise.all([loadClose(), loadSched()]);
+  return el("div", {},
+    el("div", { class: "card" }, el("h2", {}, "Download a pack"), el("div", { class: "row" }, month, dl("mis", "MIS pack (Excel)"), dl("dunning", "Dunning pack"), dl("close", "Close checklist")),
+      el("p", { class: "small muted" }, "Built from the same reports you see in the app, so the numbers always agree.")),
+    el("div", { class: "card" }, el("h2", {}, "Month-end close checklist"), checklist),
+    el("div", { class: "card" }, el("h2", {}, "Schedules"), sched));
+}
+
+// ---------- settings ----------
+async function settingsView() {
+  const d = await api("/api/security");
+  const mfa = el("div", {}), wa = el("div", {}), toks = el("div", {});
+  function drawMFA(on) {
+    if (on) {
+      const code = el("input", { type: "text", inputmode: "numeric", placeholder: "Current code", maxlength: 6, size: 8 });
+      mfa.replaceChildren(el("p", { class: "note good" }, "✓ Two-step login is on."), el("div", { class: "row" }, code, el("button", { class: "btn danger", onclick: async () => { try { await api("/api/mfa/disable", { method: "POST", body: { code: code.value } }); drawMFA(false); } catch (e) { alertModal(e.message); } } }, "Turn off")));
+    } else mfa.replaceChildren(el("p", {}, "Protect your login with a code from Google Authenticator, Microsoft Authenticator or similar."), el("button", { class: "btn primary", onclick: async () => {
+      try { const s = await api("/api/mfa/setup", { method: "POST" }); const code = el("input", { type: "text", inputmode: "numeric", placeholder: "6-digit code", maxlength: 6, size: 8 });
+        mfa.replaceChildren(el("p", {}, "Scan with your authenticator app, then enter the code it shows."), el("img", { src: s.qr, width: 180, height: 180, alt: "Authenticator QR code" }),
+          el("p", { class: "small muted" }, "Can't scan? Key: " + s.secret), el("div", { class: "row" }, code, el("button", { class: "btn primary", onclick: async () => { try { await api("/api/mfa/enable", { method: "POST", body: { code: code.value } }); drawMFA(true); } catch (e) { alertModal(e.message); } } }, "Verify & turn on")));
+      } catch (e) { alertModal(e.message); } } }, "Set up two-step login"));
+  }
+  function drawWA() {
+    const phone = el("input", { type: "tel", placeholder: "+91 98xxxxxxxx", size: 16 });
+    wa.replaceChildren(
+      d.wa_phone ? el("div", { class: "row" }, el("span", { class: "note good" }, "✓ Linked: +" + d.wa_phone), el("button", { class: "btn sm", onclick: async () => { await api("/api/whatsapp/unlink", { method: "POST" }); d.wa_phone = null; drawWA(); } }, "Unlink"))
+        : el("div", { class: "row" }, phone, el("button", { class: "btn", onclick: async () => { try { const r = await api("/api/whatsapp/link", { method: "POST", body: { phone: phone.value } }); wa.append(el("p", { class: "note info" }, r.instruction)); } catch (e) { alertModal(e.message); } } }, "Get link code")),
+      el("p", { class: "small muted" }, d.whatsapp_configured ? "Ask questions on WhatsApp and get answers from your books. Entries can't be drafted or approved on WhatsApp." : "WhatsApp chat isn't configured on this server yet (needs a WhatsApp Business account)."));
+  }
+  function drawTokens() {
+    const name = el("input", { type: "text", placeholder: "e.g. Claude on my laptop", size: 24, maxlength: 80 });
+    toks.replaceChildren(el("div", { class: "row" }, name, el("button", { class: "btn", onclick: async () => { try { const r = await api("/api/tokens", { method: "POST", body: { company: S.company, name: name.value, days: 30 } });
+        toks.append(el("div", { class: "note warn" }, el("div", {}, "Copy this token now; it won't be shown again:"), el("code", {}, r.token),
+          el("div", { class: "small" }, `Claude Code: claude mcp add --transport http agentlayer ${location.origin}/mcp --header "Authorization: Bearer ${r.token}"`))); } catch (e) { alertModal(e.message); } } }, "Create read-only token")),
+      d.tokens.length ? table(["Name", "Expires", "Last used", ""], d.tokens.map((t) => [t.Name, new Date(t.Expires).toLocaleDateString("en-IN"), t.LastUsed ? ago(t.LastUsed) : "never",
+        el("button", { class: "btn sm danger", onclick: async () => { await api(`/api/tokens/${t.ID}/revoke`, { method: "POST" }); d.tokens = d.tokens.filter((x) => x.ID !== t.ID); drawTokens(); } }, "Revoke")])) : null);
+  }
+  drawMFA(d.mfa_enabled); drawWA(); drawTokens();
+  return el("div", { class: "grid" },
+    el("div", { class: "card" }, el("h2", {}, "Two-step login"), mfa),
+    el("div", { class: "card" }, el("h2", {}, "WhatsApp"), wa),
+    S.me.role !== "viewer" ? el("div", { class: "card" }, el("h2", {}, "Claude & ChatGPT connector (MCP)"), el("p", { class: "small muted" }, "Let your own Claude or ChatGPT read this company's reports. Read-only, one company per token, expires in 30 days."), toks) : null);
+}
+
+// ---------- router ----------
+const VIEWS = { dashboard: dashboardView, ask: askView, cfo: cfoView, bankrec: bankrecView, quotes: quotesView, packs: packsView, settings: settingsView, reports: reportsView, entries: entriesView, reminders: remindersView, audit: auditView, usage: usageView };
+
+async function render() {
+  const app = $("#app");
+  hideTip();
+  if (!S.me) { app.replaceChildren(loginView()); return; }
+  S.page = (location.hash.replace("#/", "") || "dashboard");
+  if (!VIEWS[S.page]) S.page = "dashboard";
+  if (!S.me.companies.length) { app.replaceChildren(shell(el("div", { class: "card" }, "No company has synced yet. Start the connector on the Tally PC."))); return; }
+  app.replaceChildren(shell(el("p", { class: "muted" }, "Loading…")));
+  try {
+    if (!S.dashboard && S.page !== "dashboard") S.dashboard = await api("/api/dashboard?" + q({ company: S.company }));
+    const content = await VIEWS[S.page]();
+    app.replaceChildren(shell(content));
+  } catch (e) { app.replaceChildren(shell(el("div", { class: "note bad" }, e.message))); }
+}
+
+async function boot() {
+  try { S.me = await api("/api/me"); } catch { S.me = null; }
+  if (S.me) {
+    const saved = store.get("company");
+    S.company = S.me.companies.some((c) => c.guid === saved) ? saved : (S.me.companies[0] || {}).guid;
+  }
+  render();
+}
+
+applyTheme();
+// Installable app (PWA): the service worker caches only the app shell, never API data.
+if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
+addEventListener("hashchange", render);
+addEventListener("DOMContentLoaded", boot);

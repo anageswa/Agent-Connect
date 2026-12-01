@@ -1,0 +1,275 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/jackc/pgx/v5"
+
+	"agentlayer/internal/books"
+	"agentlayer/internal/posting"
+)
+
+type DraftPreview struct {
+	Voucher  posting.Voucher `json:"voucher"`
+	Method   string          `json:"method"` // rules | ai
+	Warnings []string        `json:"warnings"`
+	Errors   []string        `json:"errors"`
+	Cost     *Cost           `json:"cost,omitempty"`
+}
+
+var (
+	reAmt     = regexp.MustCompile(`(?i)(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)\s*(k|thousand|l|lakh|lakhs|lac|cr|crore)?\b(?:/-)?`)
+	rePayWord = regexp.MustCompile(`(?i)\b(paid|pay|payment|diya|diye|bheja|bheje|spent|transferred to|kharcha|koduthen|kuduthen|koduthom|kuduthom|kattinen|kattinom|kattiyachu|anuppinen|anuppinom|anupiyachu|settled|selavu)\b`)
+	reRcvWord = regexp.MustCompile(`(?i)\b(received|receive|receipt|got|collected|mila|mile|aaya|aaye|vanginen|vaanginen|vanginom|vaanginom|vandhuchu|vanthuchu|vandhadhu|kidaichuchu|kedachuchu)\b`)
+	reYest    = regexp.MustCompile(`(?i)\b(yesterday|kal|nethu|naethu|neththu)\b`)
+	reOnDate  = regexp.MustCompile(`(?i)\bon\s+(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b`)
+)
+
+var monthIdx = map[string]time.Month{"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+
+// PreviewDraft turns free text into a balanced Payment/Receipt voucher.
+// Rules first ($0); Claude Haiku only when the rules can't tell.
+func (a *Assistant) PreviewDraft(ctx context.Context, r Request, text string) (DraftPreview, error) {
+	var ledgers []books.Ledger
+	if err := a.DB(ctx, func(tx pgx.Tx) error {
+		var err error
+		ledgers, err = books.Ledgers(ctx, tx, r.CompanyGUID)
+		return err
+	}); err != nil {
+		return DraftPreview{}, err
+	}
+	pv := DraftPreview{Method: "rules", Warnings: []string{}, Errors: []string{}}
+	v, ok := parseDraft(text, ledgers, r.Today)
+	if !ok && a.Claude != nil {
+		cost := &Cost{}
+		if av, err := a.extractDraft(ctx, r, text, ledgers, cost); err == nil {
+			v, ok, pv.Method = av, true, "ai"
+		}
+		pv.Cost = cost
+		a.record(ctx, r, "extract", cost)
+	}
+	if !ok {
+		pv.Errors = append(pv.Errors, "Couldn't work out the amount, the party and whether it is a payment or a receipt. Try: \"Paid ₹12,500 to Om Logistics from HDFC\".")
+		return pv, nil
+	}
+	pv.Voucher = v
+	pv.Warnings, pv.Errors = a.ValidateDraft(ctx, r, v, ledgers)
+	return pv, nil
+}
+
+func parseAmount(text string) (float64, bool) {
+	for _, m := range reAmt.FindAllStringSubmatch(text, -1) {
+		n, err := strconv.ParseFloat(strings.ReplaceAll(m[1], ",", ""), 64)
+		if err != nil || n == 0 {
+			continue
+		}
+		switch strings.ToLower(m[2]) {
+		case "k", "thousand":
+			n *= 1e3
+		case "l", "lakh", "lakhs", "lac":
+			n *= 1e5
+		case "cr", "crore":
+			n *= 1e7
+		}
+		// skip things that look like days/dates ("on 2 nov")
+		if n < 10 {
+			continue
+		}
+		return math.Round(n*100) / 100, true
+	}
+	return 0, false
+}
+
+var (
+	rePayTa  = regexp.MustCompile(`கொடுத்தேன்|கொடுத்தோம்|செலுத்தினேன்|செலுத்தினோம்|அனுப்பினேன்|கட்டினேன்|கட்டினோம்`)
+	reRcvTa  = regexp.MustCompile(`வாங்கினேன்|வந்தது|கிடைத்தது|பெற்றோம்|பெற்றேன்|வசூலானது`)
+	reYestTa = regexp.MustCompile(`நேற்று|कल`)
+	rePayHi  = regexp.MustCompile(`दिया|दिए|भेजा|भेजे|चुकाया|भुगतान किया`)
+	reRcvHi  = regexp.MustCompile(`मिला|मिले|आया|आए|प्राप्त`)
+)
+
+func parseDraft(text string, ledgers []books.Ledger, today time.Time) (posting.Voucher, bool) {
+	pay := rePayWord.MatchString(text) || rePayTa.MatchString(text) || rePayHi.MatchString(text)
+	rcv := reRcvWord.MatchString(text) || reRcvTa.MatchString(text) || reRcvHi.MatchString(text)
+	if pay == rcv {
+		return posting.Voucher{}, false
+	}
+	amt, ok := parseAmount(reOnDate.ReplaceAllString(text, ""))
+	if !ok {
+		return posting.Voucher{}, false
+	}
+	bank, ok := books.MatchLedger(ledgers, text, "Bank Accounts", "Cash-in-Hand")
+	if !ok {
+		bank, ok = defaultBank(ledgers, strings.Contains(strings.ToLower(text), "cash"))
+		if !ok {
+			return posting.Voucher{}, false
+		}
+	}
+	var others []books.Ledger
+	for _, l := range ledgers {
+		if l.Group != "Bank Accounts" && l.Group != "Cash-in-Hand" {
+			others = append(others, l)
+		}
+	}
+	party, ok := books.MatchLedger(others, text)
+	if !ok {
+		return posting.Voucher{}, false
+	}
+	d := today
+	if reYest.MatchString(text) || reYestTa.MatchString(text) {
+		d = today.AddDate(0, 0, -1)
+	}
+	if m := reOnDate.FindStringSubmatch(text); m != nil {
+		dd, _ := strconv.Atoi(m[1])
+		mon := monthIdx[strings.ToLower(m[2])[:3]]
+		y := today.Year()
+		if mon > today.Month() {
+			y--
+		}
+		d = time.Date(y, mon, dd, 0, 0, 0, 0, time.UTC)
+	}
+	v := posting.Voucher{Date: d.Format("2006-01-02"), Narration: strings.TrimSpace(text)}
+	if pay {
+		v.Type = "Payment"
+		v.Entries = []posting.Entry{{Ledger: party.Name, Amount: -amt}, {Ledger: bank.Name, Amount: amt}}
+	} else {
+		v.Type = "Receipt"
+		v.Entries = []posting.Entry{{Ledger: bank.Name, Amount: -amt}, {Ledger: party.Name, Amount: amt}}
+	}
+	if party.Group == "Sundry Debtors" || party.Group == "Sundry Creditors" {
+		v.Party = party.Name
+	}
+	return v, true
+}
+
+func defaultBank(ledgers []books.Ledger, cash bool) (books.Ledger, bool) {
+	for _, l := range ledgers {
+		if (cash && l.Group == "Cash-in-Hand") || (!cash && l.Group == "Bank Accounts") {
+			return l, true
+		}
+	}
+	return books.Ledger{}, false
+}
+
+// extractDraft asks Claude Haiku to fill a schema whose ledger fields are
+// enums of the company's real ledgers, so it cannot invent an account.
+func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, ledgers []books.Ledger, cost *Cost) (posting.Voucher, error) {
+	var banks, others []string
+	for _, l := range ledgers {
+		if l.Group == "Bank Accounts" || l.Group == "Cash-in-Hand" {
+			banks = append(banks, l.Name)
+		} else {
+			others = append(others, l.Name)
+		}
+	}
+	if len(banks) == 0 || len(others) == 0 || len(others) > 1000 {
+		return posting.Voucher{}, fmt.Errorf("ledger list unsuitable for extraction")
+	}
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"type":         map[string]any{"type": "string", "enum": []string{"Payment", "Receipt"}},
+			"amount":       map[string]any{"type": "number"},
+			"counterparty": map[string]any{"type": "string", "enum": others},
+			"bank":         map[string]any{"type": "string", "enum": banks},
+			"date":         map[string]any{"type": "string", "description": "YYYY-MM-DD"},
+			"confident":    map[string]any{"type": "boolean"},
+		},
+		"required":             []string{"type", "amount", "counterparty", "bank", "date", "confident"},
+		"additionalProperties": false,
+	}
+	msg, err := a.Claude.call(ctx, anthropic.BetaMessageNewParams{
+		Model:     a.Claude.Models.Classifier,
+		MaxTokens: 400,
+		System: []anthropic.BetaTextBlockParam{{Text: "Extract one accounting entry (Indian business, Tally) from the user's note. " +
+			"Payment = money going out of the bank/cash ledger to the counterparty; Receipt = money coming in. " +
+			"Amounts may use k (thousand), lakh or crore. Set confident=false if the note is ambiguous."}},
+		Thinking: anthropic.BetaThinkingConfigParamUnion{OfDisabled: &anthropic.BetaThinkingConfigDisabledParam{}},
+		OutputConfig: anthropic.BetaOutputConfigParam{Effort: anthropic.BetaOutputConfigEffortLow,
+			Format: anthropic.BetaJSONOutputFormatParam{Schema: schema}},
+		Messages: []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(
+			"Today: " + r.Today.Format("2006-01-02") + "\nNote: " + text))},
+	}, cost)
+	if err != nil {
+		return posting.Voucher{}, err
+	}
+	var out struct {
+		Type, Counterparty, Bank, Date string
+		Amount                         float64
+		Confident                      bool
+	}
+	if err := json.Unmarshal([]byte(textOf(msg)), &out); err != nil {
+		return posting.Voucher{}, err
+	}
+	if !out.Confident || out.Amount <= 0 {
+		return posting.Voucher{}, fmt.Errorf("not confident")
+	}
+	amt := math.Round(out.Amount*100) / 100
+	v := posting.Voucher{Type: out.Type, Date: out.Date, Narration: strings.TrimSpace(text)}
+	if out.Type == "Payment" {
+		v.Entries = []posting.Entry{{Ledger: out.Counterparty, Amount: -amt}, {Ledger: out.Bank, Amount: amt}}
+	} else {
+		v.Entries = []posting.Entry{{Ledger: out.Bank, Amount: -amt}, {Ledger: out.Counterparty, Amount: amt}}
+	}
+	for _, l := range ledgers {
+		if l.Name == out.Counterparty && (l.Group == "Sundry Debtors" || l.Group == "Sundry Creditors") {
+			v.Party = l.Name
+		}
+	}
+	return v, nil
+}
+
+// ValidateDraft re-checks a voucher against the books. Called on preview and
+// again server-side on submit (never trust the browser's copy).
+func (a *Assistant) ValidateDraft(ctx context.Context, r Request, v posting.Voucher, ledgers []books.Ledger) (warnings, errs []string) {
+	warnings, errs = []string{}, []string{}
+	if err := v.CheckShape(); err != nil {
+		return warnings, append(errs, err.Error())
+	}
+	known := map[string]string{}
+	for _, l := range ledgers {
+		known[l.Name] = l.Group
+	}
+	for _, e := range v.Entries {
+		if _, ok := known[e.Ledger]; !ok {
+			errs = append(errs, fmt.Sprintf("ledger %q does not exist in Tally", e.Ledger))
+		}
+	}
+	d, _ := time.Parse("2006-01-02", v.Date)
+	if d.After(r.Today) {
+		errs = append(errs, "date is in the future")
+	}
+	if d.Before(books.FYStart(r.Today)) {
+		warnings = append(warnings, "date is in a previous financial year")
+	}
+	if v.Total() >= 500000 {
+		warnings = append(warnings, "large amount: "+books.INR(v.Total()))
+	}
+	if v.Party != "" && len(errs) == 0 && (v.Type == "Payment" || v.Type == "Receipt") {
+		_ = a.DB(ctx, func(tx pgx.Tx) error {
+			ag, err := books.AgeingReport(ctx, tx, r.CompanyGUID, r.Today, v.Type == "Payment")
+			if err != nil {
+				return err
+			}
+			var due float64
+			for _, p := range ag.Parties {
+				if p.Party == v.Party {
+					due = p.Outstanding
+				}
+			}
+			if v.Total() > due+0.5 {
+				warnings = append(warnings, fmt.Sprintf("%s exceeds the outstanding balance of %s (%s); this creates an advance", books.INR(v.Total()), v.Party, books.INR(due)))
+			}
+			return nil
+		})
+	}
+	return warnings, errs
+}

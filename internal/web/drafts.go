@@ -1,0 +1,242 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"agentlayer/internal/assistant"
+	"agentlayer/internal/books"
+	"agentlayer/internal/posting"
+)
+
+func (s *Server) draftRequest(r *http.Request, sess Session, co string) (assistant.Request, error) {
+	req := assistant.Request{TenantID: sess.TenantID, UserID: sess.UserID, CompanyGUID: co, Today: s.today()}
+	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+		var err error
+		req.CompanyName, err = companyName(r.Context(), tx, co)
+		return err
+	})
+	return req, err
+}
+
+func (s *Server) handleDraftPreview(w http.ResponseWriter, r *http.Request, sess Session) {
+	var in struct{ Company, Text string }
+	if err := decode(r, &in); err != nil || len(in.Text) > 500 || strings.TrimSpace(in.Text) == "" {
+		jsonErr(w, 400, "describe the entry in up to 500 characters")
+		return
+	}
+	req, err := s.draftRequest(r, sess, in.Company)
+	if err != nil {
+		jsonErr(w, 404, "unknown company")
+		return
+	}
+	pv, err := s.assistantFor(sess.TenantID).PreviewDraft(r.Context(), req, in.Text)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	var st settings
+	_ = s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error { st = s.settings(r.Context(), tx); return nil })
+	if !st.ShowCost {
+		pv.Cost = nil
+	}
+	jsonOut(w, pv)
+}
+
+func (s *Server) handleDraftCreate(w http.ResponseWriter, r *http.Request, sess Session) {
+	var in struct {
+		Company string          `json:"company"`
+		Text    string          `json:"text"`
+		Method  string          `json:"method"`
+		Voucher posting.Voucher `json:"voucher"`
+	}
+	if err := decode(r, &in); err != nil || len(in.Text) > 500 {
+		jsonErr(w, 400, "bad request")
+		return
+	}
+	if in.Method != "ai" {
+		in.Method = "rules"
+	}
+	req, err := s.draftRequest(r, sess, in.Company)
+	if err != nil {
+		jsonErr(w, 404, "unknown company")
+		return
+	}
+	a := s.assistantFor(sess.TenantID)
+	var ledgers []books.Ledger
+	_ = s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+		ledgers, err = books.Ledgers(r.Context(), tx, in.Company)
+		return err
+	})
+	if _, errs := a.ValidateDraft(r.Context(), req, in.Voucher, ledgers); len(errs) > 0 {
+		jsonErr(w, 422, strings.Join(errs, "; "))
+		return
+	}
+	var id string
+	err = s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+		raw, _ := json.Marshal(in.Voucher)
+		if err := tx.QueryRow(r.Context(), `INSERT INTO app.drafts (tenant_id, company_guid, created_by, source_text, voucher, method)
+			VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4, $5) RETURNING id`,
+			in.Company, sess.UserID, in.Text, raw, in.Method).Scan(&id); err != nil {
+			return err
+		}
+		return s.audit(r.Context(), tx, sess.Name, "draft_created", map[string]any{"draft": id, "type": in.Voucher.Type,
+			"amount": in.Voucher.Total(), "method": in.Method})
+	})
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	jsonOut(w, map[string]string{"id": id})
+}
+
+type draftRow struct {
+	ID          string          `json:"id"`
+	Status      string          `json:"status"`
+	Voucher     posting.Voucher `json:"voucher"`
+	Source      string          `json:"source_text"`
+	Method      string          `json:"method"`
+	CreatedBy   string          `json:"created_by"`
+	CreatedByID string          `json:"created_by_id"`
+	CreatedAt   time.Time       `json:"created_at"`
+	ApprovedBy  *string         `json:"approved_by"`
+	ApprovedAt  *time.Time      `json:"approved_at"`
+	PostedAt    *time.Time      `json:"posted_at"`
+	Result      *string         `json:"tally_result"`
+}
+
+func (s *Server) handleDraftList(w http.ResponseWriter, r *http.Request, sess Session) {
+	var out []draftRow
+	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(r.Context(), `SELECT d.id, d.status, d.voucher, d.source_text, d.method, cu.name, cu.id::text, d.created_at,
+			au.name, d.approved_at, d.posted_at, d.tally_result
+			FROM app.drafts d JOIN app.users cu ON cu.id = d.created_by LEFT JOIN app.users au ON au.id = d.approved_by
+			WHERE d.company_guid = $1 ORDER BY d.created_at DESC LIMIT 50`, company(r))
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (draftRow, error) {
+			var d draftRow
+			var raw []byte
+			err := r.Scan(&d.ID, &d.Status, &raw, &d.Source, &d.Method, &d.CreatedBy, &d.CreatedByID, &d.CreatedAt, &d.ApprovedBy, &d.ApprovedAt, &d.PostedAt, &d.Result)
+			if err == nil {
+				err = json.Unmarshal(raw, &d.Voucher)
+			}
+			return d, err
+		})
+		return err
+	})
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if out == nil {
+		out = []draftRow{}
+	}
+	jsonOut(w, out)
+}
+
+// handleDraftPayload builds and stores the exact bytes the owner will sign.
+func (s *Server) handleDraftPayload(w http.ResponseWriter, r *http.Request, sess Session) {
+	id := r.PathValue("id")
+	var payload string
+	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+		var p posting.Payload
+		var raw []byte
+		var createdBy, status string
+		var keyID *string
+		err := tx.QueryRow(r.Context(), `SELECT d.company_guid, c.name, d.voucher, d.created_by::text, d.status, u.approver_key_id
+			FROM app.drafts d JOIN app.companies c ON c.guid = d.company_guid JOIN app.users u ON u.id = $2
+			WHERE d.id = $1`, id, sess.UserID).Scan(&p.CompanyGUID, &p.CompanyName, &raw, &createdBy, &status, &keyID)
+		if err != nil {
+			return errNotFound
+		}
+		switch {
+		case status != "pending":
+			return errors.New("this draft is already " + status)
+		case createdBy == sess.UserID:
+			return errors.New("maker-checker: you created this draft, so someone else must approve it")
+		case keyID == nil:
+			return errors.New("register your approval key first")
+		}
+		if err := json.Unmarshal(raw, &p.Voucher); err != nil {
+			return err
+		}
+		now := s.now().UTC()
+		p.Version, p.DraftID, p.TenantID, p.ApproverID, p.ApproverName, p.KeyID = 1, id, sess.TenantID, sess.UserID, sess.Name, *keyID
+		p.IssuedAt, p.ExpiresAt = now.Format(time.RFC3339), now.Add(24*time.Hour).Format(time.RFC3339)
+		b, _ := json.Marshal(p)
+		payload = string(b)
+		_, err = tx.Exec(r.Context(), `UPDATE app.drafts SET pending_payload = $1 WHERE id = $2 AND status = 'pending'`, payload, id)
+		return err
+	})
+	if errors.Is(err, errNotFound) {
+		jsonErr(w, 404, "draft not found")
+		return
+	}
+	if err != nil {
+		jsonErr(w, 409, err.Error())
+		return
+	}
+	jsonOut(w, map[string]string{"payload": payload})
+}
+
+func (s *Server) handleDraftApprove(w http.ResponseWriter, r *http.Request, sess Session) {
+	id := r.PathValue("id")
+	var in struct {
+		Signature string `json:"signature"`
+	}
+	if err := decode(r, &in); err != nil {
+		jsonErr(w, 400, "bad request")
+		return
+	}
+	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+		var payload, spki, kid string
+		err := tx.QueryRow(r.Context(), `SELECT d.pending_payload, u.approver_spki, u.approver_key_id FROM app.drafts d, app.users u
+			WHERE d.id = $1 AND d.status = 'pending' AND u.id = $2 AND d.pending_payload IS NOT NULL`, id, sess.UserID).Scan(&payload, &spki, &kid)
+		if err != nil {
+			return errors.New("draft is not awaiting your signature")
+		}
+		if err := posting.Verify(payload, in.Signature, spki); err != nil {
+			return errors.New("signature check failed: " + err.Error())
+		}
+		var p posting.Payload
+		if err := json.Unmarshal([]byte(payload), &p); err != nil || p.ApproverID != sess.UserID || p.KeyID != kid {
+			return errors.New("payload does not belong to you")
+		}
+		if _, err := tx.Exec(r.Context(), `UPDATE app.drafts SET status = 'approved', approved_by = $2, approved_at = now(),
+			signature = $3, approver_key_id = $4 WHERE id = $1`, id, sess.UserID, in.Signature, kid); err != nil {
+			return err
+		}
+		return s.audit(r.Context(), tx, sess.Name, "draft_approved", map[string]any{"draft": id, "key_id": kid, "amount": p.Voucher.Total()})
+	})
+	if err != nil {
+		jsonErr(w, 409, err.Error())
+		return
+	}
+	jsonOut(w, map[string]string{"status": "approved"})
+}
+
+func (s *Server) handleDraftReject(w http.ResponseWriter, r *http.Request, sess Session) {
+	id := r.PathValue("id")
+	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(r.Context(), `UPDATE app.drafts SET status = 'rejected' WHERE id = $1 AND status = 'pending' AND created_by <> $2`, id, sess.UserID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errors.New("can't reject this draft")
+		}
+		return s.audit(r.Context(), tx, sess.Name, "draft_rejected", map[string]any{"draft": id})
+	})
+	if err != nil {
+		jsonErr(w, 409, err.Error())
+		return
+	}
+	jsonOut(w, map[string]string{"status": "rejected"})
+}
