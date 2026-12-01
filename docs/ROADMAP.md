@@ -128,6 +128,8 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
 
 | | Item | Notes |
 |---|---|---|
+| ✅ | UI redesign (1 Dec 2026) | Dark navigation rail, indigo accent (#4f46e5), self-hosted Inter + Noto Sans Tamil/Devanagari (OFL, `static/fonts`), icon nav in three groups, split login, Ask welcome screen. Chart colours validated for colour-blind safety in both themes (sales #4f46e5 / purchases #0d9488; dark #7b7cf2 / #0fa391; ageing uses a single-hue indigo ramp, oldest strongest). Strict CSP stays: **no inline `style` attributes**, use classes. |
+| 👤 | Native-speaker review of the new UI strings | Login and Ask welcome strings added to `static/i18n.js`. |
 | ✅ | Langfuse tracing (`internal/telemetry`) | OTLP/HTTP JSON to `/api/public/otel/v1/traces` with header `x-langfuse-ingestion-version: 4`. The older `/api/public/ingestion` batch API is no longer the documented path. No content by default. |
 | 🔜 | Test against a real self-hosted Langfuse | Langfuse's docker compose; check traces, costs and tier tags appear; build a "cost per answer by month" dashboard. Only tested against a capture server so far. |
 | 📋 | Cloud deployment | Follow the deployment prompt prepared earlier: managed Postgres, TLS, secrets in a secret manager, connector installer for Windows. |

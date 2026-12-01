@@ -6,7 +6,7 @@ const S = { me: null, company: null, page: "dashboard", chat: [], dashboard: nul
 
 // ---------- helpers ----------
 function el(tag, attrs, ...kids) {
-  const svg = ["svg", "g", "rect", "line", "text", "path", "title", "circle"].includes(tag);
+  const svg = ["svg", "g", "rect", "line", "text", "path", "title", "circle", "defs", "linearGradient", "stop"].includes(tag);
   const n = svg ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v === undefined || v === null || v === false) continue;
@@ -59,6 +59,35 @@ function table(columns, rows, numeric) {
 
 // ---------- theme ----------
 function applyTheme() { const t = store.get("theme"); if (t) document.documentElement.setAttribute("data-theme", t); }
+// ---------- icons & logo (hand-drawn 24px strokes) ----------
+const ICONS = {
+  dashboard: "M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z",
+  ask: "M21 11.5a8.4 8.4 0 0 1-12.2 7.5L3 21l2-5.3A8.5 8.5 0 1 1 21 11.5z",
+  cfo: "M3 17l6-6 4 4 8-8M15 7h6v6",
+  reports: "M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5",
+  entries: "M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01",
+  bankrec: "M3 21h18M5 21V11M10 21V11M14 21V11M19 21V11M2 11l10-7 10 7z",
+  quotes: "M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8zM7.5 7.5h.01",
+  packs: "M21 8l-9-5-9 5v8l9 5 9-5zM3 8l9 5 9-5M12 13v8",
+  reminders: "M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0",
+  audit: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10zM9 12l2 2 4-4",
+  usage: "M13 2L3 14h9l-1 8 10-12h-9z",
+  settings: "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6",
+  check: "M20 6L9 17l-5-5",
+};
+function icon(name, cls = "ico") {
+  return el("svg", { class: cls, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
+    el("path", { d: ICONS[name] }));
+}
+function logoMark(cls) { // stacked layers: the agent layer on top of your books
+  return el("svg", { class: cls, viewBox: "0 0 32 32", "aria-hidden": "true" },
+    el("rect", { width: 32, height: 32, rx: 8, fill: "#4f46e5" }),
+    el("path", { d: "M16 7.5 6.5 12.6 16 17.7l9.5-5.1z", fill: "#ffffff" }),
+    el("path", { d: "M6.5 17.2 16 22.3l9.5-5.1", fill: "none", stroke: "#c7d2fe", "stroke-width": "2.2", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+}
+const brand = () => el("div", { class: "brand" }, logoMark(), el("span", { class: "word no-tr" }, "Agent", el("b", {}, "Layer")));
+const initials = (n) => (n || "?").replace(/\(.*?\)/g, "").trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+
 function toggleTheme() {
   const cur = document.documentElement.getAttribute("data-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   const next = cur === "dark" ? "light" : "dark";
@@ -117,7 +146,7 @@ function groupedBars(data, series) {
 }
 
 function singleBars(labels, values, color) {
-  const W = 420, H = 200, L = 54, R = 8, T = 8, B = 26, ih = H - T - B, iw = W - L - R;
+  const W = 420, H = 210, L = 54, R = 8, T = 20, B = 26, ih = H - T - B, iw = W - L - R;
   const max = niceMax(Math.max(1, ...values));
   const g = el("g", {});
   for (let i = 0; i <= 4; i++) {
@@ -128,8 +157,8 @@ function singleBars(labels, values, color) {
   const band = iw / values.length, bw = Math.min(44, band * 0.6);
   values.forEach((v, i) => {
     const h = (v / max) * ih, x = L + band * i + (band - bw) / 2;
-    g.append(el("path", { class: "bar", d: barPath(x, T + ih - h, bw, Math.max(h, 0)), fill: `var(${color})` }));
-    if (v > 0) g.append(el("text", { x: x + bw / 2, y: T + ih - h - 5, "text-anchor": "middle", }, lakh(v)));
+    g.append(el("path", { class: "bar", d: barPath(x, T + ih - h, bw, Math.max(h, 0)), fill: `var(${Array.isArray(color) ? color[i] : color})` }));
+    if (v > 0) g.append(el("text", { x: x + bw / 2, y: T + ih - h - 6, "text-anchor": "middle", }, lakh(v)));
     const hit = el("rect", { class: "hit", x: L + band * i, y: T, width: band, height: ih });
     hit.addEventListener("mousemove", (e) => showTip(e, [labels[i] + " days", inr(v)]));
     hit.addEventListener("mouseleave", hideTip);
@@ -171,12 +200,23 @@ function loginView() {
     } catch (x) { err.textContent = x.message; err.hidden = false; }
   }
   const demo = (e, p) => el("button", { class: "btn sm", type: "button", onclick: () => { email.value = e; pw.value = p; submit(); } }, e.split("@")[0]);
-  return el("div", { class: "login" }, el("div", { class: "card" },
-    el("div", { class: "row" }, el("div", { class: "brand grow" }, "Agent", el("span", {}, "Layer")), langSelect()),
-    el("p", { class: "muted" }, "Your Tally books, answered."),
-    el("form", { onsubmit: submit }, email, pw, err, el("button", { class: "btn primary", type: "submit" }, "Sign in")),
-    el("div", { class: "demo muted" }, "Demo accounts: ", demo("rahul@acme.test", "demo-owner-pass"), demo("priya@acme.test", "demo-accountant-pass"),
-      el("div", {}, "Rahul is the owner (approves entries); Priya is the accountant (drafts them)."))));
+  const point = (t) => el("li", {}, icon("check"), el("span", {}, t));
+  return el("div", { class: "login" },
+    el("section", { class: "pitch" },
+      brand(),
+      el("div", {},
+        el("h2", {}, "Your Tally books, answered."),
+        el("ul", {},
+          point("Ask in Tamil, Hindi or English. Every figure comes from your Tally data."),
+          point("Nothing reaches Tally until an owner approves and signs it."),
+          point("Each company's data is kept separate and encrypted in transit."))),
+      el("div", { class: "foot" }, "Works with TallyPrime")),
+    el("section", { class: "panel" }, el("div", { class: "card" },
+      el("div", { class: "row" }, el("h1", { class: "grow" }, "Welcome back"), langSelect()),
+      el("p", { class: "muted lead" }, "Sign in to your company's books."),
+      el("form", { onsubmit: submit }, email, pw, err, el("button", { class: "btn primary", type: "submit" }, "Sign in")),
+      el("div", { class: "demo muted" }, "Demo accounts: ", demo("rahul@acme.test", "demo-owner-pass"), demo("priya@acme.test", "demo-accountant-pass"),
+        el("div", {}, "Rahul is the owner (approves entries); Priya is the accountant (drafts them).")))));
 }
 
 // ---------- shell ----------
@@ -188,15 +228,17 @@ function shell(content) {
   const pending = S.dashboard ? S.dashboard.pending_drafts : 0;
   const nav = el("nav", { class: "nav", "aria-label": "Main" }, PAGES.filter(([k]) => k !== "usage" || showUsage)
     .filter(([k]) => !["reminders", "audit", "cfo", "bankrec", "quotes", "packs"].includes(k) || S.me.role !== "viewer")
-    .map(([k, label]) => el("a", { href: "#/" + k, class: S.page === k ? "active" : null, "aria-current": S.page === k ? "page" : null },
-      label, k === "entries" && pending ? el("span", { class: "badge-count" }, pending) : null)));
+    .flatMap(([k, label]) => [k === "reports" || k === "audit" ? el("div", { class: "sep", role: "separator" }) : null,
+      el("a", { href: "#/" + k, class: S.page === k ? "active" : null, "aria-current": S.page === k ? "page" : null },
+        icon(k), el("span", { class: "lbl" }, label), k === "entries" && pending ? el("span", { class: "badge-count" }, pending) : null)]).filter(Boolean));
   const sel = el("select", { "aria-label": "Company", onchange: (e) => { S.company = e.target.value; store.set("company", S.company); S.dashboard = null; S.ledgers = null; render(); } },
     S.me.companies.map((c) => el("option", { value: c.guid, selected: c.guid === S.company }, c.name)));
   const co = S.me.companies.find((c) => c.guid === S.company);
   return el("div", { class: "shell" },
-    el("aside", { class: "side" }, el("div", { class: "brand" }, "Agent", el("span", {}, "Layer")), nav,
+    el("aside", { class: "side" }, brand(), nav,
       el("div", { class: "side-foot" },
-        el("div", { class: "small" }, S.me.name, el("span", { class: "muted" }, " · " + S.me.role)),
+        el("div", { class: "who" }, el("span", { class: "avatar", "aria-hidden": "true" }, initials(S.me.name)),
+          el("div", { class: "who-text" }, el("div", { class: "name" }, S.me.name), el("div", { class: "role" }, S.me.role))),
         el("div", { class: "row" },
           el("button", { class: "btn sm", onclick: toggleTheme, "aria-label": "Toggle dark mode" }, "Theme"),
           el("button", { class: "btn sm", onclick: async () => { await api("/api/logout", { method: "POST" }); S.me = null; render(); } }, "Sign out")))),
@@ -223,7 +265,7 @@ async function dashboardView() {
     el("div", { class: "grid two" },
       chartCard("Sales vs purchases by month", () => groupedBars(d.monthly, series),
         () => table(["Month", "Sales", "Purchases", "Expenses"], d.monthly.map((m) => [m.month, inr(m.sales), inr(m.purchases), inr(m.expenses)]), [0, 1, 1, 1]), legend),
-      chartCard("Receivables by age (days)", () => singleBars(buckets, d.ageing.buckets, "--series-1"),
+      chartCard("Receivables by age (days)", () => singleBars(buckets, d.ageing.buckets, ["--age-1", "--age-2", "--age-3", "--age-4"]),
         () => table(["Age", "Amount"], buckets.map((b, i) => [b + " days", inr(d.ageing.buckets[i])]), [0, 1]))),
     el("div", { class: "grid two" },
       el("div", { class: "card" }, el("h2", {}, "Recent entries"),
@@ -283,7 +325,9 @@ function answerView(a) {
 
 function askView() {
   const log = el("div", { class: "chat", "aria-live": "polite" });
-  const redraw = () => log.replaceChildren(...S.chat.map((m) => m.role === "user" ? el("div", { class: "msg user" }, m.text) : m.pending ? el("div", { class: "msg bot thinking" }, "Looking at your books…") : m.error ? el("div", { class: "msg bot note bad" }, m.error) : answerView(m.answer)));
+  const chipSlot = el("div", {});
+  const hero = () => el("div", { class: "hero" }, logoMark("mark"), el("h2", {}, "Ask about your books"), el("p", {}, "Try one of these, or type your own question."), chips);
+  const redraw = () => S.chat.length ? (chipSlot.replaceChildren(chips), log.replaceChildren(...S.chat.map((m) => m.role === "user" ? el("div", { class: "msg user" }, m.text) : m.pending ? el("div", { class: "msg bot thinking" }, "Looking at your books…") : m.error ? el("div", { class: "msg bot note bad" }, m.error) : answerView(m.answer)))) : log.replaceChildren(hero());
   const input = el("input", { type: "text", placeholder: PLACEHOLDER[lang()], maxlength: 500, "aria-label": "Question" });
   const chips = el("div", { class: "suggest" });
   const drawChips = () => chips.replaceChildren(...SUGGEST[lang()].map((s) => el("button", { class: "chip", onclick: () => ask(s) }, s)));
@@ -305,7 +349,7 @@ function askView() {
   if (S.askText) { const t = S.askText; S.askText = ""; setTimeout(() => ask(t)); }
   const notice = S.me.ai_enabled ? null : el("div", { class: "note info" }, "AI is off on this server (no API key). Standard questions are answered instantly from your books; open-ended analysis needs Claude.");
   return el("div", {}, notice, log, el("div", { class: "composer" },
-    langTabs, chips,
+    langTabs, chipSlot,
     el("form", { onsubmit: (e) => { e.preventDefault(); ask(input.value); } }, input, el("button", { class: "btn primary" }, "Ask")),
     el("div", { class: "row small muted" }, el("button", { class: "btn sm", onclick: () => { S.chat = []; redraw(); } }, "New conversation"),
       "Answers are computed from your synced Tally data; AI only explains them.")));
