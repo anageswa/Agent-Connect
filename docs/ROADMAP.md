@@ -97,6 +97,42 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
 
 ---
 
+### 1.15 🔜 WhatsApp: the whole app in chat (code done, wording in review, end-to-end tests pending)
+- **Built** (`internal/web/wa_bot.go`, `wa_cloud.go`, `wa_notify.go`):
+  - menu, summary and 10 reports with Excel attachments
+  - drafting entries from text, bill photos and PDFs, bank statements (CSV or XLSX)
+  - quotes and quote-to-order, packs and monthly schedules, reminders with statement links
+  - audit trail, language and company settings
+  - notifications for draft status changes, and scheduled packs delivered to WhatsApp
+- **How it's put together:** the bot calls the same shared functions as the web app, with the same role checks.
+- **Approvals happen only in the app,** via a secure link (§1.16). WhatsApp never approves.
+- **Wording** is in `internal/i18n/whatsapp.go` (English, Hindi, Tamil); `go test ./internal/i18n` checks placeholders, WhatsApp's length limits and that no key is missing. 👤 Native-speaker review pending (a prompt for this review was prepared).
+- **Still to do:**
+  - set `WEB_PUBLIC_URL` (hosted demo: `https://demo.contextmemory.co`), which approval and statement links need
+  - extend the mock Graph API for media uploads and downloads
+  - an end-to-end WhatsApp test of every flow and role
+- 👤 **Templates:** outside the 24-hour window, WhatsApp delivers only pre-approved templates.
+  1. Create a UTILITY template with a single body variable `{{1}}`, approved in English, Hindi and Tamil.
+  2. Set `WA_TEMPLATE_NOTIFY` to its name.
+  3. Meta's [Template Library](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/template-library) has ready payment and account-update templates.
+  4. Templates with a document header accept PDF only, so scheduled Excel packs sent outside the window arrive as a text notice.
+
+### 1.16 ✅ Approval devices: several devices per owner (1 Dec 2026)
+- **Primary device:** an owner's first device is their primary key, which is the one pinned on the Tally PC.
+- **Other devices** (a phone opened from WhatsApp, a second laptop) start out waiting. The primary device signs an **endorsement** for each one.
+- **The Tally PC** accepts a device key only with an endorsement from a pinned key of the same owner and tenant, one level deep (`posting.Approvers.Resolve`). So the cloud can carry trust but never create it.
+- **Database:** a trigger accepts approvals only from an owner's *active* device.
+- **Lost primary:** it's replaced by re-pinning on the Tally PC. There's deliberately no password-or-authenticator reset, because the server checks those, so a compromised server could add its own device.
+- **WhatsApp's built-in browser** is detected, and the user is asked to open Chrome or Safari.
+- **Tests:**
+  - `go test ./internal/posting` (8 ways to cheat)
+  - `scripts/tests/devices-e2e.mjs` (API, including a phone approval posted by the real connector)
+  - `scripts/tests/ui-devices.mjs` (real Chrome, three browsers)
+- **Known limits / next:**
+  - **Revocation reaches the server only, not the Tally PC.** A removed device can't get new approval payloads, but its endorsement stays valid on the Tally PC until it expires (1 year). Next step: the connector should accept a revocation list from the cloud. That only ever *removes* trust, so it's safe to take from the server.
+  - **Approvals already signed still post.** Removing a device doesn't recall approvals it already signed, because the draft guard forbids rewinding an approval the Tally PC may already be posting.
+  - 👤 **Test on a real Android phone and iPhone,** opening approval links from WhatsApp.
+
 ## 2. Organisation memory (a separate product; pitch doc exists)
 
 ✅ **Done:** schema v0.4 in `internal/db/schema.sql`: `app.mem_*` tables under forced row-level security.

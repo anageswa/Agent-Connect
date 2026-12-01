@@ -250,8 +250,11 @@ BEGIN
     END IF;
   END IF;
   IF NEW.status = 'approved' AND OLD.status = 'pending' THEN
-    SELECT u.role, u.approver_key_id INTO r, k FROM app.users u WHERE u.id = NEW.approved_by AND u.tenant_id = NEW.tenant_id;
-    IF r IS DISTINCT FROM 'owner' OR k IS NULL OR k IS DISTINCT FROM NEW.approver_key_id THEN
+    SELECT u.role INTO r FROM app.users u WHERE u.id = NEW.approved_by AND u.tenant_id = NEW.tenant_id;
+    -- the signing key must be one of this owner's active approval devices
+    SELECT d.key_id INTO k FROM app.approver_devices d
+      WHERE d.key_id = NEW.approver_key_id AND d.user_id = NEW.approved_by AND d.tenant_id = NEW.tenant_id AND d.status = 'active';
+    IF r IS DISTINCT FROM 'owner' OR k IS NULL THEN
       RAISE EXCEPTION 'approver must be an owner of this tenant using their registered key';
     END IF;
   END IF;
@@ -598,6 +601,16 @@ GRANT USAGE ON SEQUENCE app.mem_events_id_seq TO web_app;
 RESET ROLE;
 
 -- ===================== WhatsApp: full app in chat (v0.5) =====================
+-- Objects created by earlier runs of this section (before it switched roles)
+-- are handed to the owner role, so definer functions never run as a superuser.
+ALTER TABLE IF EXISTS app.wa_pending OWNER TO agentlayer_owner;
+ALTER TABLE IF EXISTS app.approver_devices OWNER TO agentlayer_owner;
+DO $$ BEGIN
+  IF to_regprocedure('app.claim_draft_events()') IS NOT NULL THEN
+    ALTER FUNCTION app.claim_draft_events() OWNER TO agentlayer_owner;
+  END IF;
+END $$;
+SET ROLE agentlayer_owner;
 -- Per-user chat preferences.
 ALTER TABLE app.users ADD COLUMN IF NOT EXISTS wa_company text;
 ALTER TABLE app.users ADD COLUMN IF NOT EXISTS wa_lang text;
@@ -632,11 +645,11 @@ GRANT SELECT, INSERT, DELETE ON app.wa_pending TO web_app;
 -- failed, rejected -> the person who drafted it). Existing drafts are marked
 -- as already announced so a deploy never floods old notifications.
 ALTER TABLE app.drafts ADD COLUMN IF NOT EXISTS notified_status text;
-UPDATE app.drafts SET notified_status = status WHERE notified_status IS NULL AND created_at < now() - interval '1 hour';
 DROP POLICY IF EXISTS owner_events_select ON app.drafts;
 CREATE POLICY owner_events_select ON app.drafts FOR SELECT TO agentlayer_owner USING (true);
 DROP POLICY IF EXISTS owner_events_update ON app.drafts;
 CREATE POLICY owner_events_update ON app.drafts FOR UPDATE TO agentlayer_owner USING (true) WITH CHECK (true);
+UPDATE app.drafts SET notified_status = status WHERE notified_status IS NULL AND created_at < now() - interval '1 hour';
 
 -- Atomically claims unannounced draft events (safe with many web replicas).
 CREATE OR REPLACE FUNCTION app.claim_draft_events()
@@ -652,3 +665,45 @@ LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = app, pg_temp AS $$
 $$;
 REVOKE ALL ON FUNCTION app.claim_draft_events() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.claim_draft_events() TO web_app;
+
+-- ===================== Approval devices (v0.6) =====================
+-- Each owner may approve from several devices. The primary key is the one
+-- pinned on the Tally PC; any other device needs an endorsement signed by a
+-- pinned key of the same owner (checked again on the Tally PC), so the cloud
+-- can carry trust but never create it. Revoking only ever removes trust.
+CREATE TABLE IF NOT EXISTS app.approver_devices (
+  key_id          text PRIMARY KEY,
+  tenant_id       uuid NOT NULL REFERENCES app.tenants(id),
+  user_id         uuid NOT NULL REFERENCES app.users(id) ON DELETE CASCADE,
+  spki            text NOT NULL,
+  label           text NOT NULL DEFAULT '' CHECK (length(label) <= 60),
+  is_primary      boolean NOT NULL DEFAULT false,
+  status          text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','active','revoked')),
+  endorser_key_id text,
+  endorsement     text,          -- JSON payload signed by the endorser
+  endorsement_sig text,
+  pending_payload text,          -- endorsement bytes awaiting a signature
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  activated_at    timestamptz,
+  revoked_at      timestamptz
+);
+CREATE INDEX IF NOT EXISTS approver_devices_user ON app.approver_devices (user_id, status);
+ALTER TABLE app.approver_devices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app.approver_devices FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON app.approver_devices;
+CREATE POLICY tenant_isolation ON app.approver_devices
+  USING      (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+GRANT SELECT, INSERT ON app.approver_devices TO web_app;
+GRANT UPDATE (status, endorser_key_id, endorsement, endorsement_sig, pending_payload, activated_at, revoked_at, label) ON app.approver_devices TO web_app;
+
+DROP POLICY IF EXISTS owner_guard_select ON app.approver_devices;
+CREATE POLICY owner_guard_select ON app.approver_devices FOR SELECT TO agentlayer_owner USING (true); -- read by the draft_guard trigger
+DROP POLICY IF EXISTS owner_migrate ON app.approver_devices;
+CREATE POLICY owner_migrate ON app.approver_devices FOR INSERT TO agentlayer_owner WITH CHECK (true); -- one-time copy below
+-- Existing single keys become each owner's primary (pinned) device.
+INSERT INTO app.approver_devices (key_id, tenant_id, user_id, spki, label, is_primary, status, activated_at)
+SELECT u.approver_key_id, u.tenant_id, u.id, u.approver_spki, 'First device', true, 'active', now()
+FROM app.users u WHERE u.approver_key_id IS NOT NULL
+ON CONFLICT (key_id) DO NOTHING;
+RESET ROLE;

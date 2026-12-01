@@ -496,18 +496,43 @@ function idb() {
 }
 async function idbGet(k) { const db = await idb(); return new Promise((res, rej) => { const r = db.transaction("keys").objectStore("keys").get(k); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
 async function idbPut(k, v) { const db = await idb(); return new Promise((res, rej) => { const t = db.transaction("keys", "readwrite"); t.objectStore("keys").put(v, k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); }
+async function idbDel(k) { const db = await idb(); return new Promise((res, rej) => { const t = db.transaction("keys", "readwrite"); t.objectStore("keys").delete(k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); }
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 
-async function ensureKey() {
+function deviceLabel() {
+  const ua = navigator.userAgent;
+  const os = /iPhone|iPad/.test(ua) ? "iPhone" : /Android/.test(ua) ? "Android" : /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : "device";
+  const br = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "Browser";
+  return br + " on " + os;
+}
+// WhatsApp and similar apps open links in a built-in browser whose storage is
+// separate (and may be cleared), so approval keys are only made in a real browser.
+const inAppBrowser = () => /FBAN|FBAV|Instagram|WhatsApp|; wv\)/.test(navigator.userAgent);
+
+// This device's approval key: created once, never exportable, kept in IndexedDB.
+// Returns the key only when the server says this device may approve.
+async function deviceKey(create) {
   let kp = await idbGet(S.me.user_id);
-  if (kp) return kp;
-  if (S.me.has_key) throw new Error("Your approval key was created in another browser. Approve from that browser, or ask an administrator to rotate it.");
-  kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]); // private key can never be exported
-  const spki = await crypto.subtle.exportKey("spki", kp.publicKey);
-  await api("/api/keys", { method: "POST", body: { spki: b64(spki) } });
-  await idbPut(S.me.user_id, kp);
+  if (!kp) {
+    if (!create) return null;
+    if (inAppBrowser()) throw new Error("Open this page in Chrome or Safari to approve: tap the menu and choose “Open in browser”. Approval keys aren't kept in WhatsApp's built-in browser.");
+    kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]); // private key can never be exported
+    await idbPut(S.me.user_id, kp); // store first, so a network error can't lose it
+  }
+  const spki = b64(await crypto.subtle.exportKey("spki", kp.publicKey));
+  const r = await api("/api/keys", { method: "POST", body: { spki, label: deviceLabel() } }); // idempotent: reports this device's status
+  if (r.status === "revoked") { // a removed device's key is retired for good: start over with a new key, added again from the primary
+    await idbDel(S.me.user_id);
+    if (!create) return null;
+    return deviceKey(true);
+  }
+  return { kp, spki, keyId: r.key_id, status: r.status, primary: r.is_primary };
+}
+async function ensureKey() {
+  const k = await deviceKey(true);
+  if (k.status === "pending") throw new Error("This device can't approve yet. On your primary device, open Settings → Approval devices and tap “Add this device”. You'll also get a WhatsApp alert.");
   S.me.has_key = true;
-  return kp;
+  return k;
 }
 
 // ---------- entries ----------
@@ -566,8 +591,8 @@ async function entriesView() {
   }
   async function approve(d) {
     try {
-      const kp = await ensureKey();
-      const { payload } = await api(`/api/drafts/${d.id}/payload`, { method: "POST" });
+      const { kp, spki } = await ensureKey();
+      const { payload } = await api(`/api/drafts/${d.id}/payload`, { method: "POST", body: { spki } });
       const p = JSON.parse(payload); // the review shows exactly the bytes being signed
       const ok = await confirmModal(el("div", {},
         el("h2", {}, "Approve and sign this entry?"),
@@ -621,10 +646,10 @@ function voucherTable(v) {
   return table(["Ledger", "Debit", "Credit"], v.entries.map((e) => [e.ledger, e.amount < 0 ? inr(-e.amount) : "", e.amount > 0 ? inr(e.amount) : ""]), [0, 1, 1]);
 }
 
-function confirmModal(body) {
+function confirmModal(body, okLabel = "Sign & approve", danger = false) {
   return new Promise((res) => {
     const close = (v) => { bg.remove(); res(v); };
-    const ok = el("button", { class: "btn primary", onclick: () => close(true) }, "Sign & approve");
+    const ok = el("button", { class: danger ? "btn danger" : "btn primary", onclick: () => close(true) }, okLabel);
     const bg = el("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) close(false); } },
       el("div", { class: "card modal", role: "dialog", "aria-modal": "true" }, body, el("div", { class: "row" }, ok, el("button", { class: "btn", onclick: () => close(false) }, "Cancel"))));
     document.body.append(bg); ok.focus();
@@ -826,7 +851,40 @@ async function packsView() {
 // ---------- settings ----------
 async function settingsView() {
   const d = await api("/api/security");
-  const mfa = el("div", {}), wa = el("div", {}), toks = el("div", {});
+  const mfa = el("div", {}), wa = el("div", {}), toks = el("div", {}), devs = el("div", {});
+  async function drawDevices() {
+    if (S.me.role !== "owner") return;
+    try {
+      const [list, mine] = await Promise.all([api("/api/devices"), deviceKey(false)]);
+      const meIsPrimary = mine && mine.primary && mine.status === "active";
+      const rows = list.map((x) => {
+        const here = mine && mine.keyId === x.key_id;
+        const badge = el("span", { class: "status " + (x.status === "pending" ? "pending" : "posted") }, x.is_primary ? "primary" : x.status === "pending" ? "waiting" : "active");
+        const add = x.status === "pending" && meIsPrimary ? el("button", { class: "btn sm primary", onclick: () => endorse(x, mine) }, "Add this device") : null;
+        const del = el("button", { class: "btn sm danger", onclick: () => revoke(x) }, "Remove");
+        return el("div", { class: "row" }, el("b", {}, x.label), here ? el("span", { class: "muted small" }, "This device") : null, badge, el("span", { class: "grow" }), add, del);
+      });
+      devs.replaceChildren(el("p", { class: "small muted" }, "Devices that can approve entries for you. Your primary device is the one pinned on the Tally PC; other devices must be added from it."),
+        ...(rows.length ? rows : [el("p", { class: "muted" }, "No approval devices yet. The first time you approve an entry, this browser becomes your primary device.")]));
+    } catch (e) { devs.replaceChildren(el("p", { class: "note bad" }, e.message)); }
+  }
+  async function endorse(x, mine) {
+    try {
+      const { payload } = await api(`/api/devices/${x.key_id}/endorse-payload`, { method: "POST", body: { endorser_spki: mine.spki } });
+      const ok = await confirmModal(el("div", {}, el("h2", {}, "Add this device as an approval device?"), el("p", {}, el("b", {}, x.label)),
+        el("p", { class: "small muted" }, "Only add a device you are holding yourself. The Tally PC will check this approval from your primary device before trusting it.")), "Sign & add device");
+      if (!ok) return;
+      const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, mine.kp.privateKey, new TextEncoder().encode(payload));
+      await api(`/api/devices/${x.key_id}/endorse`, { method: "POST", body: { endorser_spki: mine.spki, signature: b64(sig) } });
+      drawDevices();
+    } catch (e) { alertModal(e.message); }
+  }
+  async function revoke(x) {
+    const ok = await confirmModal(el("div", {}, el("h2", {}, "Remove this device?"), el("p", {}, el("b", {}, x.label)),
+      el("p", { class: "small muted" }, "It can't approve anything after this. Entries it already approved still go to Tally.")), "Remove", true);
+    if (!ok) return;
+    try { const r = await api(`/api/devices/${x.key_id}/revoke`, { method: "POST" }); if (r.note) alertModal(r.note); drawDevices(); } catch (e) { alertModal(e.message); }
+  }
   function drawMFA(on) {
     if (on) {
       const code = el("input", { type: "text", inputmode: "numeric", placeholder: "Current code", maxlength: 6, size: 8 });
@@ -842,7 +900,7 @@ async function settingsView() {
     wa.replaceChildren(
       d.wa_phone ? el("div", { class: "row" }, el("span", { class: "note good" }, "✓ Linked: +" + d.wa_phone), el("button", { class: "btn sm", onclick: async () => { await api("/api/whatsapp/unlink", { method: "POST" }); d.wa_phone = null; drawWA(); } }, "Unlink"))
         : el("div", { class: "row" }, phone, el("button", { class: "btn", onclick: async () => { try { const r = await api("/api/whatsapp/link", { method: "POST", body: { phone: phone.value } }); wa.append(el("p", { class: "note info" }, r.instruction)); } catch (e) { alertModal(e.message); } } }, "Get link code")),
-      el("p", { class: "small muted" }, d.whatsapp_configured ? "Ask questions on WhatsApp and get answers from your books. Entries can't be drafted or approved on WhatsApp." : "WhatsApp chat isn't configured on this server yet (needs a WhatsApp Business account)."));
+      el("p", { class: "small muted" }, d.whatsapp_configured ? "Use the whole app on WhatsApp: questions, reports, entries, bills, bank statements, quotes and reminders. Approving an entry opens this app on your phone, where it is signed on your device." : "WhatsApp chat isn't configured on this server yet (needs a WhatsApp Business account)."));
   }
   function drawTokens() {
     const name = el("input", { type: "text", placeholder: "e.g. Claude on my laptop", size: 24, maxlength: 80 });
@@ -850,12 +908,13 @@ async function settingsView() {
         toks.append(el("div", { class: "note warn" }, el("div", {}, "Copy this token now; it won't be shown again:"), el("code", {}, r.token),
           el("div", { class: "small" }, `Claude Code: claude mcp add --transport http agentlayer ${location.origin}/mcp --header "Authorization: Bearer ${r.token}"`))); } catch (e) { alertModal(e.message); } } }, "Create read-only token")),
       d.tokens.length ? table(["Name", "Expires", "Last used", ""], d.tokens.map((t) => [t.Name, new Date(t.Expires).toLocaleDateString("en-IN"), t.LastUsed ? ago(t.LastUsed) : "never",
-        el("button", { class: "btn sm danger", onclick: async () => { await api(`/api/tokens/${t.ID}/revoke`, { method: "POST" }); d.tokens = d.tokens.filter((x) => x.ID !== t.ID); drawTokens(); } }, "Revoke")])) : null);
+        el("button", { class: "btn sm danger", onclick: async () => { await api(`/api/tokens/${t.ID}/revoke`, { method: "POST" }); d.tokens = d.tokens.filter((x) => x.ID !== t.ID); drawTokens(); } }, "Revoke")])) : "");
   }
-  drawMFA(d.mfa_enabled); drawWA(); drawTokens();
+  drawMFA(d.mfa_enabled); drawWA(); drawTokens(); drawDevices();
   return el("div", { class: "grid" },
     el("div", { class: "card" }, el("h2", {}, "Two-step login"), mfa),
     el("div", { class: "card" }, el("h2", {}, "WhatsApp"), wa),
+    S.me.role === "owner" ? el("div", { class: "card" }, el("h2", {}, "Approval devices"), devs) : null,
     S.me.role !== "viewer" ? el("div", { class: "card" }, el("h2", {}, "Claude & ChatGPT connector (MCP)"), el("p", { class: "small muted" }, "Let your own Claude or ChatGPT read this company's reports. Read-only, one company per token, expires in 30 days."), toks) : null);
 }
 

@@ -124,6 +124,10 @@ func (s *Server) Handler() http.Handler {
 	api("POST /api/drafts/{id}/approve", "owner", s.handleDraftApprove)
 	api("POST /api/drafts/{id}/reject", "owner", s.handleDraftReject)
 	api("POST /api/keys", "owner", s.handleRegisterKey)
+	api("GET /api/devices", "owner", s.handleDeviceList)
+	api("POST /api/devices/{kid}/endorse-payload", "owner", s.handleEndorsePayload)
+	api("POST /api/devices/{kid}/endorse", "owner", s.handleEndorse)
+	api("POST /api/devices/{kid}/revoke", "owner", s.handleDeviceRevoke)
 	api("GET /api/reminders", "owner,accountant", s.handleReminders)
 	api("GET /api/audit", "owner,accountant", s.handleAudit)
 	api("GET /api/usage", "owner", s.handleUsage)
@@ -294,9 +298,10 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess Session) 
 			list = append(list, co{c.GUID, c.Name, c.LastSync.Format(time.RFC3339)})
 		}
 		out["companies"] = list
-		var key *string
-		_ = tx.QueryRow(r.Context(), `SELECT approver_key_id FROM app.users WHERE id = $1`, sess.UserID).Scan(&key)
-		out["has_key"] = key != nil
+		var devices int
+		_ = tx.QueryRow(r.Context(), `SELECT count(*) FROM app.approver_devices WHERE user_id = $1 AND status = 'active'`, sess.UserID).Scan(&devices)
+		out["has_key"] = devices > 0
+		out["devices"] = devices
 		out["settings"] = s.settings(r.Context(), tx)
 		out["today"] = s.today().Format("2006-01-02")
 		return nil
@@ -752,46 +757,14 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request, sess Sessio
 
 // ---------------- approver keys ----------------
 
-func (s *Server) handleRegisterKey(w http.ResponseWriter, r *http.Request, sess Session) {
-	var in struct {
-		SPKI string `json:"spki"`
-	}
-	if err := decode(r, &in); err != nil {
-		jsonErr(w, 400, "bad request")
-		return
-	}
-	kid, err := posting.KeyID(in.SPKI)
-	if err != nil {
-		jsonErr(w, 400, "invalid key: "+err.Error())
-		return
-	}
-	err = s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(r.Context(), `UPDATE app.users SET approver_key_id = $1, approver_spki = $2 WHERE id = $3 AND approver_key_id IS NULL`, kid, in.SPKI, sess.UserID)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return errors.New("a key is already registered; rotating keys needs an administrator")
-		}
-		return s.audit(r.Context(), tx, sess.Name, "approver_key_registered", map[string]any{"key_id": kid})
-	})
-	if err != nil {
-		jsonErr(w, 409, err.Error())
-		return
-	}
-	if s.demoApprovers != "" {
-		s.writeDemoApprovers(r.Context(), sess.TenantID)
-	}
-	jsonOut(w, map[string]string{"key_id": kid})
-}
-
 // writeDemoApprovers simulates the out-of-band step where an administrator
 // pins approver keys on the Tally PC. DEMO ONLY: in production the cloud must
 // never be able to change what the connector trusts.
 func (s *Server) writeDemoApprovers(ctx context.Context, tenant string) {
 	a := posting.Approvers{TenantID: tenant}
 	_ = s.scoped(ctx, tenant, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT approver_key_id, name, approver_spki FROM app.users WHERE approver_key_id IS NOT NULL AND role = 'owner'`)
+		rows, err := tx.Query(ctx, `SELECT d.key_id, u.name, d.spki FROM app.approver_devices d JOIN app.users u ON u.id = d.user_id
+			WHERE d.is_primary AND d.status = 'active' AND u.role = 'owner'`)
 		if err != nil {
 			return err
 		}

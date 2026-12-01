@@ -172,15 +172,18 @@ func (s *Server) handleDraftList(w http.ResponseWriter, r *http.Request, sess Se
 // handleDraftPayload builds and stores the exact bytes the owner will sign.
 func (s *Server) handleDraftPayload(w http.ResponseWriter, r *http.Request, sess Session) {
 	id := r.PathValue("id")
+	var in struct {
+		SPKI string `json:"spki"` // this device's public key
+	}
+	_ = decode(r, &in)
 	var payload string
 	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
 		var p posting.Payload
 		var raw []byte
 		var createdBy, status string
-		var keyID *string
-		err := tx.QueryRow(r.Context(), `SELECT d.company_guid, c.name, d.voucher, d.created_by::text, d.status, u.approver_key_id
-			FROM app.drafts d JOIN app.companies c ON c.guid = d.company_guid JOIN app.users u ON u.id = $2
-			WHERE d.id = $1`, id, sess.UserID).Scan(&p.CompanyGUID, &p.CompanyName, &raw, &createdBy, &status, &keyID)
+		err := tx.QueryRow(r.Context(), `SELECT d.company_guid, c.name, d.voucher, d.created_by::text, d.status
+			FROM app.drafts d JOIN app.companies c ON c.guid = d.company_guid
+			WHERE d.id = $1`, id).Scan(&p.CompanyGUID, &p.CompanyName, &raw, &createdBy, &status)
 		if err != nil {
 			return errNotFound
 		}
@@ -189,8 +192,18 @@ func (s *Server) handleDraftPayload(w http.ResponseWriter, r *http.Request, sess
 			return errors.New("this draft is already " + status)
 		case createdBy == sess.UserID:
 			return errors.New("maker-checker: you created this draft, so someone else must approve it")
-		case keyID == nil:
-			return errors.New("register your approval key first")
+		}
+		dev, err := s.deviceForApproval(r.Context(), tx, sess.UserID, in.SPKI)
+		if err != nil {
+			return err
+		}
+		keyID := &dev.KeyID
+		if !dev.IsPrimary { // the Tally PC trusts this device through its endorsement
+			if dev.endorsement == nil || dev.endorseSig == nil {
+				return errors.New("this device has no endorsement; add it again from your primary device")
+			}
+			p.DeviceSPKI = dev.spki
+			p.Endorsement = &posting.SignedEndorsement{Payload: *dev.endorsement, Signature: *dev.endorseSig}
 		}
 		if err := json.Unmarshal(raw, &p.Voucher); err != nil {
 			return err
@@ -224,18 +237,20 @@ func (s *Server) handleDraftApprove(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
-		var payload, spki, kid string
-		err := tx.QueryRow(r.Context(), `SELECT d.pending_payload, u.approver_spki, u.approver_key_id FROM app.drafts d, app.users u
-			WHERE d.id = $1 AND d.status = 'pending' AND u.id = $2 AND d.pending_payload IS NOT NULL`, id, sess.UserID).Scan(&payload, &spki, &kid)
-		if err != nil {
+		var payload string
+		if err := tx.QueryRow(r.Context(), `SELECT pending_payload FROM app.drafts WHERE id = $1 AND status = 'pending' AND pending_payload IS NOT NULL`, id).Scan(&payload); err != nil {
 			return errors.New("draft is not awaiting your signature")
+		}
+		var p posting.Payload
+		if err := json.Unmarshal([]byte(payload), &p); err != nil || p.ApproverID != sess.UserID {
+			return errors.New("payload does not belong to you")
+		}
+		kid, spki := p.KeyID, ""
+		if err := tx.QueryRow(r.Context(), `SELECT spki FROM app.approver_devices WHERE key_id = $1 AND user_id = $2 AND status = 'active'`, kid, sess.UserID).Scan(&spki); err != nil {
+			return errors.New("the device that requested this approval is no longer active")
 		}
 		if err := posting.Verify(payload, in.Signature, spki); err != nil {
 			return errors.New("signature check failed: " + err.Error())
-		}
-		var p posting.Payload
-		if err := json.Unmarshal([]byte(payload), &p); err != nil || p.ApproverID != sess.UserID || p.KeyID != kid {
-			return errors.New("payload does not belong to you")
 		}
 		if _, err := tx.Exec(r.Context(), `UPDATE app.drafts SET status = 'approved', approved_by = $2, approved_at = now(),
 			signature = $3, approver_key_id = $4 WHERE id = $1`, id, sess.UserID, in.Signature, kid); err != nil {

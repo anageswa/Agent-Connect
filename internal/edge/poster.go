@@ -76,17 +76,19 @@ func (p *Poster) Run(ctx context.Context) (posted, failed int, err error) {
 }
 
 func (p *Poster) one(ctx context.Context, c command, ap posting.Approvers, comps []tally.Company) (status, detail string, retry bool) {
-	key, ok := ap.Key(c.KeyID)
-	if !ok {
-		return "failed", "approver key " + c.KeyID + " is not pinned on this Tally PC", false
-	}
-	if err := posting.Verify(c.Payload, c.Signature, key.SPKI); err != nil {
-		return "failed", "signature invalid: " + err.Error(), false
-	}
 	var pl posting.Payload
 	if err := json.Unmarshal([]byte(c.Payload), &pl); err != nil {
 		return "failed", "payload unreadable", false
 	}
+	// The key must be pinned here, or be a device endorsed by a pinned key.
+	spki, ownerName, err := ap.Resolve(c.KeyID, pl, p.Now())
+	if err != nil {
+		return "failed", err.Error(), false
+	}
+	if err := posting.Verify(c.Payload, c.Signature, spki); err != nil {
+		return "failed", "signature invalid: " + err.Error(), false
+	}
+	pl.ApproverName = ownerName // name from the pinned trust file, never from the cloud
 	exp, err := time.Parse(time.RFC3339, pl.ExpiresAt)
 	switch {
 	case pl.Version != 1:

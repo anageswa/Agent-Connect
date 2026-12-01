@@ -115,4 +115,3 @@ func (s *Server) waSendPack(ctx context.Context, tenant, userID, pack, name stri
 		s.log.Warn("whatsapp scheduled pack", "err", err)
 	}
 }
-

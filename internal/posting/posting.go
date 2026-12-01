@@ -110,6 +110,71 @@ type Payload struct {
 	IssuedAt     string  `json:"issued_at"`
 	ExpiresAt    string  `json:"expires_at"`
 	Voucher      Voucher `json:"voucher"`
+	// Set when the signing key is an additional device (not pinned on the
+	// Tally PC): its public key and the endorsement from a pinned key.
+	DeviceSPKI  string             `json:"device_spki,omitempty"`
+	Endorsement *SignedEndorsement `json:"endorsement,omitempty"`
+}
+
+// Endorsement is a pinned approver key vouching for another device key of the
+// same person ("this phone is also mine"). Only a key pinned on the Tally PC
+// can endorse, and only one level deep, so the cloud can never add trust: it
+// can only carry endorsements that an owner's own device signed.
+type Endorsement struct {
+	Version       int    `json:"v"`
+	Type          string `json:"type"` // "device-endorsement"
+	TenantID      string `json:"tenant_id"`
+	OwnerID       string `json:"owner_id"`
+	OwnerName     string `json:"owner_name"`
+	KeyID         string `json:"key_id"` // the endorsed device key
+	SPKI          string `json:"spki"`
+	Label         string `json:"label"`
+	EndorserKeyID string `json:"endorser_key_id"`
+	IssuedAt      string `json:"issued_at"`
+	ExpiresAt     string `json:"expires_at"`
+}
+
+type SignedEndorsement struct {
+	Payload   string `json:"payload"`   // exact JSON bytes of an Endorsement
+	Signature string `json:"signature"` // by the endorser key
+}
+
+// Resolve returns the public key and owner name that must have signed an
+// approval with keyID: a pinned key directly, or a device key endorsed by a
+// pinned key of the same tenant.
+func (a Approvers) Resolve(keyID string, pl Payload, now time.Time) (spki, name string, err error) {
+	if k, ok := a.Key(keyID); ok {
+		return k.SPKI, k.Name, nil
+	}
+	if pl.Endorsement == nil {
+		return "", "", fmt.Errorf("approver key %s is not pinned on this Tally PC", keyID)
+	}
+	var e Endorsement
+	if err := json.Unmarshal([]byte(pl.Endorsement.Payload), &e); err != nil {
+		return "", "", errors.New("device endorsement unreadable")
+	}
+	root, ok := a.Key(e.EndorserKeyID)
+	if !ok {
+		return "", "", fmt.Errorf("device %s was endorsed by key %s, which is not pinned on this Tally PC", keyID, e.EndorserKeyID)
+	}
+	if err := Verify(pl.Endorsement.Payload, pl.Endorsement.Signature, root.SPKI); err != nil {
+		return "", "", errors.New("device endorsement signature invalid: " + err.Error())
+	}
+	kid, kerr := KeyID(e.SPKI)
+	exp, terr := time.Parse(time.RFC3339, e.ExpiresAt)
+	switch {
+	case e.Version != 1 || e.Type != "device-endorsement":
+		return "", "", errors.New("unsupported device endorsement")
+	case e.TenantID != a.TenantID:
+		return "", "", errors.New("device endorsement is for a different tenant")
+	case kerr != nil || kid != keyID || e.KeyID != keyID || pl.DeviceSPKI != e.SPKI:
+		return "", "", errors.New("device endorsement does not match the signing key")
+	case pl.ApproverID != e.OwnerID:
+		return "", "", errors.New("device endorsement belongs to someone else")
+	case terr != nil || now.After(exp):
+		return "", "", errors.New("device endorsement expired; endorse this device again")
+	}
+	return e.SPKI, root.Name, nil
 }
 
 func KeyID(spkiB64 string) (string, error) {

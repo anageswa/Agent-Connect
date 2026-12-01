@@ -57,11 +57,13 @@ bad1.status === 422 ? ok("tampered (unbalanced) voucher rejected server-side") :
 const created = (await acct("/api/drafts", { method: "POST", body: { company: co, text: "Paid ₹12,500 to Om Logistics from HDFC for freight", method: pv.method, voucher: pv.voucher } })).body;
 created.id ? ok("draft submitted by accountant") : bad("create " + JSON.stringify(created));
 r = await acct(`/api/drafts/${created.id}/payload`, { method: "POST" }); r.status === 403 ? ok("accountant cannot approve (403)") : bad("acct approve " + r.status);
-r = await owner(`/api/drafts/${created.id}/payload`, { method: "POST" }); r.status === 409 && /register/.test(r.body.error) ? ok("owner must register a device key first") : bad("nokey " + r.status + JSON.stringify(r.body));
+r = await owner(`/api/drafts/${created.id}/payload`, { method: "POST" }); r.status === 409 && /approval key/.test(r.body.error) ? ok("owner must approve from a registered device") : bad("nokey " + r.status + JSON.stringify(r.body));
 const kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-r = await owner("/api/keys", { method: "POST", body: { spki: b64(await crypto.subtle.exportKey("spki", kp.publicKey)) } }); r.status === 200 ? ok("owner registered non-extractable P-256 key " + r.body.key_id) : bad("key " + JSON.stringify(r.body));
-r = await owner("/api/keys", { method: "POST", body: { spki: b64(await crypto.subtle.exportKey("spki", kp.publicKey)) } }); r.status === 409 ? ok("second key registration refused (rotation needs admin)") : bad("rekey " + r.status);
-const { payload } = (await owner(`/api/drafts/${created.id}/payload`, { method: "POST" })).body;
+const spki = b64(await crypto.subtle.exportKey("spki", kp.publicKey));
+r = await owner("/api/keys", { method: "POST", body: { spki, label: "Test laptop" } }); r.status === 200 && r.body.is_primary && r.body.status === "active" ? ok("owner registered non-extractable P-256 key as primary " + r.body.key_id) : bad("key " + JSON.stringify(r.body));
+const kp2 = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+r = await owner("/api/keys", { method: "POST", body: { spki: b64(await crypto.subtle.exportKey("spki", kp2.publicKey)), label: "Unknown device" } }); r.body.status === "pending" ? ok("a second key only waits; it can't approve until the primary adds it") : bad("rekey " + JSON.stringify(r.body));
+const { payload } = (await owner(`/api/drafts/${created.id}/payload`, { method: "POST", body: { spki } })).body;
 r = await owner(`/api/drafts/${created.id}/approve`, { method: "POST", body: { signature: b64(new Uint8Array(64)) } }); r.status === 409 ? ok("forged signature rejected") : bad("forged " + r.status);
 const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kp.privateKey, new TextEncoder().encode(payload));
 r = await owner(`/api/drafts/${created.id}/approve`, { method: "POST", body: { signature: b64(sig) } }); r.status === 200 ? ok("owner signed and approved") : bad("approve " + JSON.stringify(r.body));
@@ -72,7 +74,7 @@ found ? ok("posted voucher synced back from Tally exactly once") : bad("not sync
 
 console.log("== owner can't approve own draft (maker-checker)");
 const own = (await owner("/api/drafts", { method: "POST", body: { company: co, text: "Received 5000 from Khan Hardware", method: "rules", voucher: { type: "Receipt", date: me.today, party: "Khan Hardware", narration: "Received 5000 from Khan Hardware", entries: [{ ledger: "HDFC Bank Current A/c", amount: -5000 }, { ledger: "Khan Hardware", amount: 5000 }] } } })).body;
-r = await owner(`/api/drafts/${own.id}/payload`, { method: "POST" }); r.status === 409 && /maker-checker/.test(r.body.error) ? ok("self-approval blocked") : bad("self " + r.status);
+r = await owner(`/api/drafts/${own.id}/payload`, { method: "POST", body: { spki } }); r.status === 409 && /maker-checker/.test(r.body.error) ? ok("self-approval blocked") : bad("self " + r.status);
 
 console.log("== audit trail");
 const au = (await owner("/api/audit")).body; const acts = new Set(au.events.map((e) => e.action));
