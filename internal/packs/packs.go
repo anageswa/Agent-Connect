@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -25,7 +26,7 @@ type book struct {
 
 func newBook() *book {
 	f := excelize.NewFile()
-	hdr, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Color: "FFFFFF"}, Fill: excelize.Fill{Type: "pattern", Color: []string{"2370CD"}, Pattern: 1}})
+	hdr, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Color: "FFFFFF"}, Fill: excelize.Fill{Type: "pattern", Color: []string{"4F46E5"}, Pattern: 1}})
 	money, _ := f.NewStyle(&excelize.Style{CustomNumFmt: strPtr(`[$₹-4009]#,##,##0;-[$₹-4009]#,##,##0`)})
 	bold, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Size: 13}})
 	return &book{f: f, hdr: hdr, money: money, b: bold}
@@ -59,6 +60,23 @@ func (k *book) sheet(name, title string, cols []string, rows [][]any) {
 			}
 		}
 	}
+}
+
+// Table builds a one-sheet workbook from any table (used to attach reports on
+// WhatsApp). Strings are written as text, never as formulas.
+func Table(sheet, title string, cols []string, rows [][]any) ([]byte, error) {
+	k := newBook()
+	k.sheet(clipSheet(sheet), title, cols, rows)
+	return k.bytes()
+}
+
+// clipSheet keeps sheet names inside Excel's 31-character limit and character set.
+func clipSheet(s string) string {
+	s = strings.NewReplacer(":", " ", "/", "-", "\\", "-", "?", "", "*", "", "[", "(", "]", ")").Replace(s)
+	if r := []rune(s); len(r) > 31 {
+		s = string(r[:31])
+	}
+	return s
 }
 
 func colName(i int) string { n, _ := excelize.ColumnNumberToName(i); return n }

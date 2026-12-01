@@ -89,6 +89,9 @@ func NeedsAnalysis(q string) bool {
 
 func (a *Assistant) rules(ctx context.Context, r Request, q string) (Answer, bool, error) {
 	in := intent{Language: detectLang(q)}
+	if r.Lang == "en" || r.Lang == "hi" || r.Lang == "ta" {
+		in.Language = r.Lang
+	}
 	if native := nativeIntents(q); native != nil {
 		for _, t := range native {
 			if t.re.MatchString(q) {

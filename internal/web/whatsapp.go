@@ -1,7 +1,6 @@
 package web
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -32,11 +31,13 @@ import (
 // request path so Meta always gets a fast 200.
 type waConfig struct {
 	AppSecret, VerifyToken, AccessToken, PhoneNumberID, APIBase string
+	PublicURL                                                   string // app URL for approval and statement links (WEB_PUBLIC_URL)
 }
 
 func waFromEnv() *waConfig {
 	c := &waConfig{AppSecret: os.Getenv("WA_APP_SECRET"), VerifyToken: os.Getenv("WA_VERIFY_TOKEN"), AccessToken: os.Getenv("WA_ACCESS_TOKEN"),
-		PhoneNumberID: os.Getenv("WA_PHONE_NUMBER_ID"), APIBase: os.Getenv("WA_API_BASE")}
+		PhoneNumberID: os.Getenv("WA_PHONE_NUMBER_ID"), APIBase: os.Getenv("WA_API_BASE"),
+		PublicURL: strings.TrimRight(os.Getenv("WEB_PUBLIC_URL"), "/")}
 	if c.AppSecret == "" || c.VerifyToken == "" || c.AccessToken == "" || c.PhoneNumberID == "" {
 		return nil
 	}
@@ -45,8 +46,6 @@ func waFromEnv() *waConfig {
 	}
 	return c
 }
-
-type waMsg struct{ ID, From, Text string }
 
 func (s *Server) registerWhatsApp(mux *http.ServeMux, api func(string, string, func(http.ResponseWriter, *http.Request, Session))) {
 	api("POST /api/whatsapp/link", "", s.handleWALink)
@@ -60,6 +59,7 @@ func (s *Server) registerWhatsApp(mux *http.ServeMux, api func(string, string, f
 	for range 2 {
 		go s.waWorker()
 	}
+	go s.waEvents(context.Background())
 }
 
 func (s *Server) handleWAVerify(w http.ResponseWriter, r *http.Request) {
@@ -92,6 +92,23 @@ func (s *Server) handleWAWebhook(w http.ResponseWriter, r *http.Request) {
 					Messages []struct {
 						ID, From, Type string
 						Text           struct{ Body string }
+						Interactive    struct {
+							Type        string
+							ButtonReply struct{ ID, Title string } `json:"button_reply"`
+							ListReply   struct{ ID, Title string } `json:"list_reply"`
+						}
+						Button struct{ Payload, Text string } // quick reply on a template
+						Image  struct {
+							ID       string
+							MimeType string `json:"mime_type"`
+							Caption  string
+						}
+						Document struct {
+							ID       string
+							MimeType string `json:"mime_type"`
+							Filename string
+							Caption  string
+						}
 					}
 				}
 			}
@@ -101,7 +118,28 @@ func (s *Server) handleWAWebhook(w http.ResponseWriter, r *http.Request) {
 	for _, e := range p.Entry {
 		for _, c := range e.Changes {
 			for _, msg := range c.Value.Messages {
-				if msg.Type != "text" || msg.ID == "" {
+				if msg.ID == "" {
+					continue
+				}
+				in := waMsg{ID: msg.ID, From: digits(msg.From), Type: msg.Type}
+				switch msg.Type {
+				case "text":
+					in.Text = strings.TrimSpace(msg.Text.Body)
+				case "interactive":
+					in.ReplyID, in.Text = msg.Interactive.ButtonReply.ID, msg.Interactive.ButtonReply.Title
+					if msg.Interactive.Type == "list_reply" {
+						in.ReplyID, in.Text = msg.Interactive.ListReply.ID, msg.Interactive.ListReply.Title
+					}
+				case "button":
+					in.Type, in.ReplyID, in.Text = "interactive", msg.Button.Payload, msg.Button.Text
+				case "image":
+					in.MediaID, in.Mime, in.Text = msg.Image.ID, msg.Image.MimeType, msg.Image.Caption
+				case "document":
+					in.MediaID, in.Mime, in.Filename, in.Text = msg.Document.ID, msg.Document.MimeType, clip(msg.Document.Filename, 120), msg.Document.Caption
+				default:
+					in.Type = "other"
+				}
+				if len(in.ReplyID) > 256 || len(in.Text) > 4096 {
 					continue
 				}
 				tag, err := s.pool.Exec(r.Context(), `INSERT INTO app.wa_seen (message_id) VALUES ($1) ON CONFLICT DO NOTHING`, msg.ID)
@@ -109,7 +147,7 @@ func (s *Server) handleWAWebhook(w http.ResponseWriter, r *http.Request) {
 					continue // already processed (Meta retry)
 				}
 				select {
-				case s.waQueue <- waMsg{msg.ID, digits(msg.From), strings.TrimSpace(msg.Text.Body)}:
+				case s.waQueue <- in:
 				default:
 					s.log.Error("whatsapp queue full; message dropped", "id", msg.ID)
 				}
@@ -124,20 +162,20 @@ var reLink = regexp.MustCompile(`(?i)^link\s+(\d{6})$`)
 func (s *Server) waWorker() {
 	for msg := range s.waQueue {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		reply := s.waHandle(ctx, msg)
-		if reply != "" {
-			if err := s.waSend(ctx, msg.From, reply); err != nil {
+		for _, out := range s.waHandle(ctx, msg) {
+			if err := s.waDeliver(ctx, msg.From, out); err != nil {
 				s.log.Error("whatsapp send", "err", err)
+				break
 			}
 		}
 		cancel()
 	}
 }
 
-func (s *Server) waHandle(ctx context.Context, msg waMsg) string {
+func (s *Server) waHandle(ctx context.Context, msg waMsg) []waOut {
 	lang := assistant.DetectLang(msg.Text)
 	if lang == "en" && (reLink.MatchString(msg.Text) || !strings.ContainsAny(strings.ToLower(msg.Text), "abcdefghijklmnopqrstuvwxyz")) {
-		lang = "ta" // Tamil-first: a bare code or emoji gets Tamil system replies
+		lang = "ta" // Tamil-first: a bare code, emoji, photo or file gets Tamil system replies
 	}
 	T := func(k string, a ...any) string { return i18n.T(lang, k, a...) }
 	var uid, tenant, name, role string
@@ -145,11 +183,11 @@ func (s *Server) waHandle(ctx context.Context, msg waMsg) string {
 	err := s.pool.QueryRow(ctx, `SELECT id::text, tenant_id::text, name, role, COALESCE(linked,false) FROM app.wa_user($1)`, msg.From).Scan(&uid, &tenant, &name, &role, &linked)
 	if err != nil {
 		if s.askLimit.allow("wa-unknown|" + msg.From) {
-			return T("wa.unlinked")
+			return one(T("wa.unlinked"))
 		}
-		return ""
+		return nil
 	}
-	if m := reLink.FindStringSubmatch(msg.Text); m != nil && !linked {
+	if m := reLink.FindStringSubmatch(msg.Text); m != nil && !linked && msg.Type == "text" {
 		ok := false
 		_ = s.scoped(ctx, tenant, func(tx pgx.Tx) error {
 			var hash string
@@ -166,35 +204,48 @@ func (s *Server) waHandle(ctx context.Context, msg waMsg) string {
 			return s.audit(ctx, tx, name, "whatsapp_linked", map[string]any{"phone": mask(msg.From)})
 		})
 		if ok {
-			return T("wa.linked")
+			return []waOut{{Text: T("wa.linked"), Buttons: []waBtn{{"menu:menu", T("wa.menu.button")}}}}
 		}
-		return T("wa.badcode")
+		return one(T("wa.badcode"))
 	}
 	if !linked {
-		return ""
+		return nil
 	}
 	if !s.askLimit.allow("wa|" + uid) {
-		return T("wa.fast")
+		return one(T("wa.fast"))
 	}
-	var co, cname string
-	var st settings
+	u := &waUser{Sess: Session{UserID: uid, TenantID: tenant, Name: name, Role: role}}
+	var prefCo, prefLang string
 	_ = s.scoped(ctx, tenant, func(tx pgx.Tx) error {
-		cs, err := books.Companies(ctx, tx)
-		if err == nil && len(cs) > 0 {
-			co, cname = cs[0].GUID, cs[0].Name
-		}
-		st = s.settings(ctx, tx)
+		_ = tx.QueryRow(ctx, `SELECT COALESCE(wa_company,''), COALESCE(wa_lang,'') FROM app.users WHERE id = $1`, uid).Scan(&prefCo, &prefLang)
+		var err error
+		u.Companies, err = books.Companies(ctx, tx)
 		return err
 	})
-	if co == "" {
-		return "No company has synced yet."
+	// Language: a real sentence sets it; commands, taps, photos and files keep the saved one.
+	switch {
+	case msg.Type == "text" && msg.Text != "" && !waCommand(msg.Text):
+		u.Lang = lang
+		if lang != prefLang {
+			_ = s.scoped(ctx, tenant, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `UPDATE app.users SET wa_lang = $2 WHERE id = $1`, uid, lang)
+				return err
+			})
+		}
+	case prefLang != "":
+		u.Lang = prefLang
+	default:
+		u.Lang = lang
 	}
-	ans, err := s.assistantFor(tenant).Ask(ctx, assistant.Request{TenantID: tenant, UserID: uid, CompanyGUID: co, CompanyName: cname,
-		Question: msg.Text, Today: s.today(), BudgetUSD: st.BudgetUSD})
-	if err != nil && ans.Text == "" {
-		return T("wa.error")
+	for _, c := range u.Companies {
+		if u.Co == "" || c.GUID == prefCo {
+			u.Co, u.CoName = c.GUID, c.Name
+		}
 	}
-	return waFormat(ans, cname, lang)
+	if u.Co == "" {
+		return one(u.T("wa.nocompany"))
+	}
+	return s.waRoute(ctx, u, msg)
 }
 
 // waFormat turns an answer into plain WhatsApp text (no tables, ≤ 4000 chars).
@@ -211,37 +262,12 @@ func waFormat(a assistant.Answer, company, lang string) string {
 			b.WriteString("\n• " + strings.Join(row[:min(len(row), 3)], " · "))
 		}
 	}
-	for _, act := range a.Actions {
-		if act.Kind == "draft" {
-			b.WriteString("\n\n" + i18n.T(lang, "wa.nodraft"))
-		}
-	}
 	b.WriteString("\n\n— " + company)
 	out := b.String()
 	if len(out) > 4000 {
 		out = out[:3990] + "…"
 	}
 	return out
-}
-
-func (s *Server) waSend(ctx context.Context, to, text string) error {
-	payload, _ := json.Marshal(map[string]any{"messaging_product": "whatsapp", "to": to, "type": "text", "text": map[string]any{"body": text, "preview_url": false}})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.wa.APIBase+"/"+s.wa.PhoneNumberID+"/messages", bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+s.wa.AccessToken)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("graph API %d: %s", resp.StatusCode, b)
-	}
-	return nil
 }
 
 func digits(s string) string {

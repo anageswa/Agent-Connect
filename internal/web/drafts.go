@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -22,6 +23,50 @@ func (s *Server) draftRequest(r *http.Request, sess Session, co string) (assista
 		return err
 	})
 	return req, err
+}
+
+// validationError carries the reasons a voucher can't become a draft.
+type validationError string
+
+func (e validationError) Error() string { return string(e) }
+
+// createDraft validates a voucher against the company's ledgers and stores it
+// as a pending draft. Shared by the web app and WhatsApp so both apply exactly
+// the same checks, storage and audit trail.
+func (s *Server) createDraft(ctx context.Context, sess Session, co, text, method string, v posting.Voucher, channel string) (string, error) {
+	if method != "ai" {
+		method = "rules"
+	}
+	if len(text) > 500 {
+		text = text[:500]
+	}
+	req := assistant.Request{TenantID: sess.TenantID, UserID: sess.UserID, CompanyGUID: co, Today: s.today()}
+	var ledgers []books.Ledger
+	if err := s.scoped(ctx, sess.TenantID, func(tx pgx.Tx) error {
+		var err error
+		if req.CompanyName, err = companyName(ctx, tx, co); err != nil {
+			return errNotFound
+		}
+		ledgers, err = books.Ledgers(ctx, tx, co)
+		return err
+	}); err != nil {
+		return "", err
+	}
+	if _, errs := s.assistantFor(sess.TenantID).ValidateDraft(ctx, req, v, ledgers); len(errs) > 0 {
+		return "", validationError(strings.Join(errs, "; "))
+	}
+	var id string
+	err := s.scoped(ctx, sess.TenantID, func(tx pgx.Tx) error {
+		raw, _ := json.Marshal(v)
+		if err := tx.QueryRow(ctx, `INSERT INTO app.drafts (tenant_id, company_guid, created_by, source_text, voucher, method)
+			VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4, $5) RETURNING id`,
+			co, sess.UserID, text, raw, method).Scan(&id); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, sess.Name, "draft_created", map[string]any{"draft": id, "type": v.Type,
+			"amount": v.Total(), "method": method, "channel": channel})
+	})
+	return id, err
 }
 
 func (s *Server) handleDraftPreview(w http.ResponseWriter, r *http.Request, sess Session) {
@@ -62,33 +107,16 @@ func (s *Server) handleDraftCreate(w http.ResponseWriter, r *http.Request, sess 
 	if in.Method != "ai" {
 		in.Method = "rules"
 	}
-	req, err := s.draftRequest(r, sess, in.Company)
-	if err != nil {
+	id, err := s.createDraft(r.Context(), sess, in.Company, in.Text, in.Method, in.Voucher, "web")
+	var ve validationError
+	switch {
+	case errors.Is(err, errNotFound):
 		jsonErr(w, 404, "unknown company")
 		return
-	}
-	a := s.assistantFor(sess.TenantID)
-	var ledgers []books.Ledger
-	_ = s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
-		ledgers, err = books.Ledgers(r.Context(), tx, in.Company)
-		return err
-	})
-	if _, errs := a.ValidateDraft(r.Context(), req, in.Voucher, ledgers); len(errs) > 0 {
-		jsonErr(w, 422, strings.Join(errs, "; "))
+	case errors.As(err, &ve):
+		jsonErr(w, 422, string(ve))
 		return
-	}
-	var id string
-	err = s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
-		raw, _ := json.Marshal(in.Voucher)
-		if err := tx.QueryRow(r.Context(), `INSERT INTO app.drafts (tenant_id, company_guid, created_by, source_text, voucher, method)
-			VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4, $5) RETURNING id`,
-			in.Company, sess.UserID, in.Text, raw, in.Method).Scan(&id); err != nil {
-			return err
-		}
-		return s.audit(r.Context(), tx, sess.Name, "draft_created", map[string]any{"draft": id, "type": in.Voucher.Type,
-			"amount": in.Voucher.Total(), "method": in.Method})
-	})
-	if err != nil {
+	case err != nil:
 		s.fail(w, err)
 		return
 	}
@@ -223,20 +251,24 @@ func (s *Server) handleDraftApprove(w http.ResponseWriter, r *http.Request, sess
 }
 
 func (s *Server) handleDraftReject(w http.ResponseWriter, r *http.Request, sess Session) {
-	id := r.PathValue("id")
-	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(r.Context(), `UPDATE app.drafts SET status = 'rejected' WHERE id = $1 AND status = 'pending' AND created_by <> $2`, id, sess.UserID)
+	if err := s.rejectDraft(r.Context(), sess, r.PathValue("id"), "web"); err != nil {
+		jsonErr(w, 409, err.Error())
+		return
+	}
+	jsonOut(w, map[string]string{"status": "rejected"})
+}
+
+// rejectDraft marks a pending draft rejected. Only an owner who didn't draft
+// it may reject (maker-checker); the caller checks the role.
+func (s *Server) rejectDraft(ctx context.Context, sess Session, id, channel string) error {
+	return s.scoped(ctx, sess.TenantID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE app.drafts SET status = 'rejected' WHERE id = $1 AND status = 'pending' AND created_by <> $2`, id, sess.UserID)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
 			return errors.New("can't reject this draft")
 		}
-		return s.audit(r.Context(), tx, sess.Name, "draft_rejected", map[string]any{"draft": id})
+		return s.audit(ctx, tx, sess.Name, "draft_rejected", map[string]any{"draft": id, "channel": channel})
 	})
-	if err != nil {
-		jsonErr(w, 409, err.Error())
-		return
-	}
-	jsonOut(w, map[string]string{"status": "rejected"})
 }

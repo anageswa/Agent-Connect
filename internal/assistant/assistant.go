@@ -42,6 +42,7 @@ type Request struct {
 	History          []Turn
 	Today            time.Time
 	BudgetUSD        float64
+	Lang             string // optional: reply language (en|hi|ta) when the question text can't tell, e.g. a WhatsApp menu tap
 }
 
 type Turn struct {
@@ -100,7 +101,7 @@ func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
 	}); err != nil {
 		return Answer{}, err
 	}
-	key := cacheKey(r.CompanyGUID, q, r.Today, len(r.History) > 0)
+	key := cacheKey(r.CompanyGUID, r.Lang+"|"+q, r.Today, len(r.History) > 0) // the reply language is part of the answer
 
 	// Tier 0: cache. Only genuine follow-ups ("what about last month?") depend
 	// on the conversation; a question that stands on its own is served from

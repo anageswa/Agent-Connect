@@ -122,15 +122,7 @@ func (s *Server) handleBankRec(w http.ResponseWriter, r *http.Request, sess Sess
 			return
 		}
 	}
-	var rec books.Reconciliation
-	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
-		var err error
-		if rec, err = books.Reconcile(r.Context(), tx, in.Company, in.Bank, in.Lines); err != nil {
-			return err
-		}
-		return s.audit(r.Context(), tx, sess.Name, "bank_reconciled", map[string]any{"bank": in.Bank, "lines": len(in.Lines),
-			"matched": len(rec.Matched), "unmatched": len(rec.OnlyInStatement)})
-	})
+	rec, err := s.reconcile(r.Context(), sess, in.Company, in.Bank, in.Lines, "web")
 	if err != nil {
 		jsonErr(w, 400, err.Error())
 		return
@@ -210,48 +202,7 @@ func (s *Server) handleQuoteCreate(w http.ResponseWriter, r *http.Request, sess 
 		jsonErr(w, 400, "a quotation needs a customer and 1-50 lines")
 		return
 	}
-	d := &in.Doc
-	if d.GSTPct != 0 && d.GSTPct != 5 && d.GSTPct != 12 && d.GSTPct != 18 && d.GSTPct != 28 {
-		jsonErr(w, 400, "GST must be 0, 5, 12, 18 or 28%")
-		return
-	}
-	if d.Validity <= 0 || d.Validity > 90 {
-		d.Validity = 15
-	}
-	d.Taxable = 0 // totals are always recomputed on the server
-	for _, l := range d.Lines {
-		if l.Qty <= 0 || l.Rate < 0 || l.Discount < 0 || l.Discount > 50 {
-			jsonErr(w, 400, "each line needs a positive quantity, a rate and a discount of 0-50%")
-			return
-		}
-		d.Taxable += math.Round(l.Qty*l.Rate*(1-l.Discount/100)*100) / 100
-	}
-	d.Tax = math.Round(d.Taxable*d.GSTPct) / 100
-	d.Total = d.Taxable + d.Tax
-	d.Date = s.today().Format("2006-01-02")
-	var id, number string
-	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
-		ledgers, err := books.Ledgers(r.Context(), tx, in.Company)
-		if err != nil {
-			return err
-		}
-		found := false
-		for _, l := range ledgers {
-			found = found || (l.Name == d.Party && l.Group == "Sundry Debtors")
-		}
-		if !found {
-			return errors.New("customer must be a Sundry Debtors ledger in Tally")
-		}
-		var n int
-		_ = tx.QueryRow(r.Context(), `SELECT count(*) + 1 FROM app.quotes WHERE company_guid = $1`, in.Company).Scan(&n)
-		number = fmt.Sprintf("QT/%s/%04d", s.today().Format("06"), n)
-		raw, _ := json.Marshal(d)
-		if err := tx.QueryRow(r.Context(), `INSERT INTO app.quotes (tenant_id, company_guid, number, party, doc, created_by)
-			VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4, $5) RETURNING id`, in.Company, number, d.Party, raw, sess.UserID).Scan(&id); err != nil {
-			return err
-		}
-		return s.audit(r.Context(), tx, sess.Name, "quote_created", map[string]any{"number": number, "party": d.Party, "total": d.Total})
-	})
+	id, number, err := s.createQuote(r.Context(), sess, in.Company, &in.Doc, "web")
 	if err != nil {
 		jsonErr(w, 400, err.Error())
 		return
@@ -294,11 +245,25 @@ func (s *Server) handleQuoteList(w http.ResponseWriter, r *http.Request, sess Se
 // handleQuoteOrder turns a quotation into a Sales Order draft that goes
 // through the same owner approval + signature as every other posting.
 func (s *Server) handleQuoteOrder(w http.ResponseWriter, r *http.Request, sess Session) {
+	draftID, err := s.quoteToOrder(r.Context(), sess, r.PathValue("id"), "web")
+	if errors.Is(err, errNotFound) {
+		jsonErr(w, 404, "quotation not found")
+		return
+	}
+	if err != nil {
+		jsonErr(w, 409, err.Error())
+		return
+	}
+	jsonOut(w, map[string]string{"draft_id": draftID})
+}
+
+// quoteToOrder turns an open quotation into a pending Sales Order draft.
+func (s *Server) quoteToOrder(ctx context.Context, sess Session, quoteID, channel string) (string, error) {
 	var draftID string
-	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+	err := s.scoped(ctx, sess.TenantID, func(tx pgx.Tx) error {
 		var co, number, status string
 		var raw []byte
-		if err := tx.QueryRow(r.Context(), `SELECT company_guid, number, status, doc FROM app.quotes WHERE id = $1`, r.PathValue("id")).Scan(&co, &number, &status, &raw); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT company_guid, number, status, doc FROM app.quotes WHERE id = $1`, quoteID).Scan(&co, &number, &status, &raw); err != nil {
 			return errNotFound
 		}
 		if status != "open" {
@@ -308,7 +273,7 @@ func (s *Server) handleQuoteOrder(w http.ResponseWriter, r *http.Request, sess S
 		if err := json.Unmarshal(raw, &d); err != nil {
 			return err
 		}
-		ledgers, err := books.Ledgers(r.Context(), tx, co)
+		ledgers, err := books.Ledgers(ctx, tx, co)
 		if err != nil {
 			return err
 		}
@@ -328,24 +293,16 @@ func (s *Server) handleQuoteOrder(w http.ResponseWriter, r *http.Request, sess S
 			return err
 		}
 		vraw, _ := json.Marshal(v)
-		if err := tx.QueryRow(r.Context(), `INSERT INTO app.drafts (tenant_id, company_guid, created_by, source_text, voucher, method)
+		if err := tx.QueryRow(ctx, `INSERT INTO app.drafts (tenant_id, company_guid, created_by, source_text, voucher, method)
 			VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4, 'rules') RETURNING id`, co, sess.UserID, "Quotation "+number+" → sales order", vraw).Scan(&draftID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(r.Context(), `UPDATE app.quotes SET status = 'ordered', draft_id = $2 WHERE id = $1`, r.PathValue("id"), draftID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE app.quotes SET status = 'ordered', draft_id = $2 WHERE id = $1`, quoteID, draftID); err != nil {
 			return err
 		}
-		return s.audit(r.Context(), tx, sess.Name, "draft_created", map[string]any{"draft": draftID, "type": "Sales Order", "quote": number, "amount": d.Taxable})
+		return s.audit(ctx, tx, sess.Name, "draft_created", map[string]any{"draft": draftID, "type": "Sales Order", "quote": number, "amount": d.Taxable, "channel": channel})
 	})
-	if errors.Is(err, errNotFound) {
-		jsonErr(w, 404, "quotation not found")
-		return
-	}
-	if err != nil {
-		jsonErr(w, 409, err.Error())
-		return
-	}
-	jsonOut(w, map[string]string{"draft_id": draftID})
+	return draftID, err
 }
 
 // ---------------- packs ----------------
@@ -525,6 +482,11 @@ func (s *Server) runDuePacks(ctx context.Context) {
 	type due struct{ id, tenant string }
 	dues, _ := pgx.CollectRows(rows, func(r pgx.CollectableRow) (due, error) { var d due; return d, r.Scan(&d.id, &d.tenant) })
 	for _, d := range dues {
+		var deliver struct {
+			user, pack, name string
+			month            time.Time
+			data             []byte
+		}
 		err := s.scoped(ctx, d.tenant, func(tx pgx.Tx) error {
 			var co, pack string
 			if err := tx.QueryRow(ctx, `SELECT company_guid, pack FROM app.pack_schedules WHERE id = $1`, d.id).Scan(&co, &pack); err != nil {
@@ -539,15 +501,19 @@ func (s *Server) runDuePacks(ctx context.Context) {
 				month = month.AddDate(0, -1, 0)
 			}
 			var lang string
-			_ = tx.QueryRow(ctx, `SELECT lang FROM app.pack_schedules WHERE id = $1`, d.id).Scan(&lang)
+			_ = tx.QueryRow(ctx, `SELECT lang, created_by::text FROM app.pack_schedules WHERE id = $1`, d.id).Scan(&lang, &deliver.user)
 			data, name, err := packs.Build(ctx, tx, co, cname, pack, month, s.today(), i18n.Norm(lang))
 			if err != nil {
 				return err
 			}
+			deliver.pack, deliver.name, deliver.month, deliver.data = pack, name, month, data
 			_, err = tx.Exec(ctx, `INSERT INTO app.pack_files (tenant_id, company_guid, pack, schedule_id, filename, content)
 				VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4, $5)`, co, pack, d.id, name, data)
 			return err
 		})
+		if err == nil && deliver.data != nil {
+			s.waSendPack(ctx, d.tenant, deliver.user, deliver.pack, deliver.name, deliver.month, deliver.data) // after commit, outside the transaction
+		}
 		if err != nil {
 			s.log.Error("scheduled pack", "schedule", d.id, "err", err)
 		} else {
@@ -577,25 +543,37 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request, sess 
 	if in.Days <= 0 || in.Days > 30 {
 		in.Days = 7
 	}
-	exp := s.now().Add(time.Duration(in.Days) * 24 * time.Hour)
-	var id string
-	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(r.Context(), `INSERT INTO app.share_links (tenant_id, company_guid, party, created_by, expires_at)
-			VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4) RETURNING id`, in.Company, in.Party, sess.UserID, exp).Scan(&id); err != nil {
-			return err
-		}
-		return s.audit(r.Context(), tx, sess.Name, "share_link_created", map[string]any{"party": in.Party, "days": in.Days})
-	})
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	token := id + "." + fmt.Sprint(exp.Unix()) + "." + s.shareMAC(id, exp.Unix())
 	scheme := "http"
 	if r.TLS != nil || s.secureCookies {
 		scheme = "https"
 	}
-	jsonOut(w, map[string]string{"url": scheme + "://" + r.Host + "/s/" + token + "?lang=" + uiLang(r), "expires": exp.Format("2 Jan 2006")})
+	u, exp, err := s.shareLink(r.Context(), sess, in.Company, in.Party, in.Days, scheme+"://"+r.Host, uiLang(r), "web")
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	jsonOut(w, map[string]string{"url": u, "expires": exp})
+}
+
+// shareLink creates a signed, expiring, read-only statement link for one customer.
+func (s *Server) shareLink(ctx context.Context, sess Session, co, party string, days int, base, lang, channel string) (string, string, error) {
+	if days <= 0 || days > 30 {
+		days = 7
+	}
+	exp := s.now().Add(time.Duration(days) * 24 * time.Hour)
+	var id string
+	err := s.scoped(ctx, sess.TenantID, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO app.share_links (tenant_id, company_guid, party, created_by, expires_at)
+			VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4) RETURNING id`, co, party, sess.UserID, exp).Scan(&id); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, sess.Name, "share_link_created", map[string]any{"party": party, "days": days, "channel": channel})
+	})
+	if err != nil {
+		return "", "", err
+	}
+	token := id + "." + fmt.Sprint(exp.Unix()) + "." + s.shareMAC(id, exp.Unix())
+	return base + "/s/" + token + "?lang=" + lang, exp.Format("2 Jan 2006"), nil
 }
 
 var sharePage = template.Must(template.New("s").Parse(`<!doctype html><html lang="{{.Lang}}"><head><meta charset="utf-8">
@@ -681,4 +659,65 @@ func (s *Server) handleSharePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	render(200)
+}
+
+// createQuote validates and stores a quotation; totals are always recomputed here.
+func (s *Server) createQuote(ctx context.Context, sess Session, co string, d *quoteDoc, channel string) (string, string, error) {
+	if d.Party == "" || len(d.Lines) == 0 || len(d.Lines) > 50 || len(d.Notes) > 1000 {
+		return "", "", errors.New("a quotation needs a customer and 1-50 lines")
+	}
+	if d.GSTPct != 0 && d.GSTPct != 5 && d.GSTPct != 12 && d.GSTPct != 18 && d.GSTPct != 28 {
+		return "", "", errors.New("GST must be 0, 5, 12, 18 or 28%")
+	}
+	if d.Validity <= 0 || d.Validity > 90 {
+		d.Validity = 15
+	}
+	d.Taxable = 0 // totals are always recomputed on the server
+	for _, l := range d.Lines {
+		if l.Qty <= 0 || l.Rate < 0 || l.Discount < 0 || l.Discount > 50 {
+			return "", "", errors.New("each line needs a positive quantity, a rate and a discount of 0-50%")
+		}
+		d.Taxable += math.Round(l.Qty*l.Rate*(1-l.Discount/100)*100) / 100
+	}
+	d.Tax = math.Round(d.Taxable*d.GSTPct) / 100
+	d.Total = d.Taxable + d.Tax
+	d.Date = s.today().Format("2006-01-02")
+	var id, number string
+	err := s.scoped(ctx, sess.TenantID, func(tx pgx.Tx) error {
+		ledgers, err := books.Ledgers(ctx, tx, co)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, l := range ledgers {
+			found = found || (l.Name == d.Party && l.Group == "Sundry Debtors")
+		}
+		if !found {
+			return errors.New("customer must be a Sundry Debtors ledger in Tally")
+		}
+		var n int
+		_ = tx.QueryRow(ctx, `SELECT count(*) + 1 FROM app.quotes WHERE company_guid = $1`, co).Scan(&n)
+		number = fmt.Sprintf("QT/%s/%04d", s.today().Format("06"), n)
+		raw, _ := json.Marshal(d)
+		if err := tx.QueryRow(ctx, `INSERT INTO app.quotes (tenant_id, company_guid, number, party, doc, created_by)
+			VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4, $5) RETURNING id`, co, number, d.Party, raw, sess.UserID).Scan(&id); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, sess.Name, "quote_created", map[string]any{"number": number, "party": d.Party, "total": d.Total, "channel": channel})
+	})
+	return id, number, err
+}
+
+// reconcile matches statement lines against a bank ledger and records it in the audit trail.
+func (s *Server) reconcile(ctx context.Context, sess Session, co, bank string, lines []books.StatementLine, channel string) (books.Reconciliation, error) {
+	var rec books.Reconciliation
+	err := s.scoped(ctx, sess.TenantID, func(tx pgx.Tx) error {
+		var err error
+		if rec, err = books.Reconcile(ctx, tx, co, bank, lines); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, sess.Name, "bank_reconciled", map[string]any{"bank": bank, "lines": len(lines),
+			"matched": len(rec.Matched), "unmatched": len(rec.OnlyInStatement), "channel": channel})
+	})
+	return rec, err
 }

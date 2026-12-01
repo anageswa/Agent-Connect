@@ -596,3 +596,59 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON app.mem_connections, app.mem_groups, app
 GRANT USAGE ON SEQUENCE app.mem_events_id_seq TO web_app;
 
 RESET ROLE;
+
+-- ===================== WhatsApp: full app in chat (v0.5) =====================
+-- Per-user chat preferences.
+ALTER TABLE app.users ADD COLUMN IF NOT EXISTS wa_company text;
+ALTER TABLE app.users ADD COLUMN IF NOT EXISTS wa_lang text;
+DO $$ BEGIN
+  ALTER TABLE app.users ADD CONSTRAINT users_wa_lang_chk CHECK (wa_lang IS NULL OR wa_lang IN ('en','hi','ta'));
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+GRANT SELECT (wa_company, wa_lang) ON app.users TO web_app;
+GRANT UPDATE (wa_company, wa_lang) ON app.users TO web_app;
+
+-- Single-use, short-lived pending chat actions (a draft awaiting "Submit", a
+-- bank statement awaiting a bank choice, a quotation awaiting "Create").
+-- Button ids carry only the row id; the row must belong to the tapping user.
+CREATE TABLE IF NOT EXISTS app.wa_pending (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id   uuid NOT NULL REFERENCES app.tenants(id),
+  user_id     uuid NOT NULL REFERENCES app.users(id) ON DELETE CASCADE,
+  kind        text NOT NULL CHECK (kind IN ('draft','bankrec','quote')),
+  payload     jsonb NOT NULL CHECK (octet_length(payload::text) <= 2000000),
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  expires_at  timestamptz NOT NULL DEFAULT now() + interval '30 minutes'
+);
+CREATE INDEX IF NOT EXISTS wa_pending_user ON app.wa_pending (user_id, created_at DESC);
+ALTER TABLE app.wa_pending ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app.wa_pending FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON app.wa_pending;
+CREATE POLICY tenant_isolation ON app.wa_pending
+  USING      (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+GRANT SELECT, INSERT, DELETE ON app.wa_pending TO web_app;
+
+-- Draft status changes announced on WhatsApp (pending -> owners; posted,
+-- failed, rejected -> the person who drafted it). Existing drafts are marked
+-- as already announced so a deploy never floods old notifications.
+ALTER TABLE app.drafts ADD COLUMN IF NOT EXISTS notified_status text;
+UPDATE app.drafts SET notified_status = status WHERE notified_status IS NULL AND created_at < now() - interval '1 hour';
+DROP POLICY IF EXISTS owner_events_select ON app.drafts;
+CREATE POLICY owner_events_select ON app.drafts FOR SELECT TO agentlayer_owner USING (true);
+DROP POLICY IF EXISTS owner_events_update ON app.drafts;
+CREATE POLICY owner_events_update ON app.drafts FOR UPDATE TO agentlayer_owner USING (true) WITH CHECK (true);
+
+-- Atomically claims unannounced draft events (safe with many web replicas).
+CREATE OR REPLACE FUNCTION app.claim_draft_events()
+RETURNS TABLE (tenant_id uuid, draft_id uuid, status text)
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  UPDATE app.drafts d SET notified_status = d.status
+  WHERE d.id IN (
+    SELECT x.id FROM app.drafts x
+    WHERE x.notified_status IS DISTINCT FROM x.status AND x.status IN ('pending','posted','failed','rejected')
+      AND x.created_at > now() - interval '7 days'
+    ORDER BY x.created_at FOR UPDATE SKIP LOCKED LIMIT 50)
+  RETURNING d.tenant_id, d.id, d.status
+$$;
+REVOKE ALL ON FUNCTION app.claim_draft_events() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.claim_draft_events() TO web_app;
