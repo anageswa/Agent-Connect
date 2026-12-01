@@ -97,25 +97,27 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
 
 ---
 
-### 1.15 🔜 WhatsApp: the whole app in chat (code done, wording in review, end-to-end tests pending)
+### 1.15 ✅ WhatsApp: the whole app in chat (1 Dec 2026)
 - **Built** (`internal/web/wa_bot.go`, `wa_cloud.go`, `wa_notify.go`):
   - menu, summary and 10 reports with Excel attachments
   - drafting entries from text, bill photos and PDFs, bank statements (CSV or XLSX)
   - quotes and quote-to-order, packs and monthly schedules, reminders with statement links
   - audit trail, language and company settings
-  - notifications for draft status changes, and scheduled packs delivered to WhatsApp
-- **How it's put together:** the bot calls the same shared functions as the web app, with the same role checks.
-- **Approvals happen only in the app,** via a secure link (§1.16). WhatsApp never approves.
-- **Wording** is in `internal/i18n/whatsapp.go` (English, Hindi, Tamil); `go test ./internal/i18n` checks placeholders, WhatsApp's length limits and that no key is missing. 👤 Native-speaker review pending (a prompt for this review was prepared).
-- **Still to do:**
-  - set `WEB_PUBLIC_URL` (hosted demo: `https://demo.contextmemory.co`), which approval and statement links need
-  - extend the mock Graph API for media uploads and downloads
-  - an end-to-end WhatsApp test of every flow and role
-- 👤 **Templates:** outside the 24-hour window, WhatsApp delivers only pre-approved templates.
-  1. Create a UTILITY template with a single body variable `{{1}}`, approved in English, Hindi and Tamil.
-  2. Set `WA_TEMPLATE_NOTIFY` to its name.
-  3. Meta's [Template Library](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/template-library) has ready payment and account-update templates.
-  4. Templates with a document header accept PDF only, so scheduled Excel packs sent outside the window arrive as a text notice.
+- **Approvals** happen only in the app, via a secure link (§1.16).
+- **Notifications:**
+  - owners: "needs approval"
+  - the person who drafted it: "posted", "failed" or "rejected"
+  - scheduled packs delivered to WhatsApp
+- **Language:** Tamil by default until the user writes a real sentence or picks a language. Wording is in `internal/i18n/whatsapp.go`.
+- **Links:** `WEB_PUBLIC_URL` sets the address used in approval and statement links. The demo uses `http://127.0.0.1:8080`; the hosted demo should use `https://demo.contextmemory.co`.
+- **Tests:** `scripts/tests/run-wa-tests.sh` runs 47 checks through the signed webhook against a mock Graph API, with media uploads and downloads. They cover every flow, role refusals, single-use buttons and notifications. The bill-photo step makes one Claude call.
+- **👤 Still yours:**
+  1. **Native-speaker review** of the Hindi and Tamil wording.
+  2. **Approved WhatsApp template:**
+     - Create a UTILITY template with a single body variable `{{1}}`, approved in English, Hindi and Tamil, and set `WA_TEMPLATE_NOTIFY` to its name.
+     - Outside the 24-hour window, WhatsApp delivers only templates. Meta's [Template Library](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/template-library) has ready payment and account-update ones.
+     - Templates with a document header accept PDF only, so scheduled Excel packs sent outside the window arrive as a text notice.
+  3. **Real-number test:** once the WhatsApp Business number is live, test with real phones (Android and iPhone), including opening approval links.
 
 ### 1.16 ✅ Approval devices: several devices per owner (1 Dec 2026)
 - **Primary device:** an owner's first device is their primary key, which is the one pinned on the Tally PC.
@@ -208,4 +210,6 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
 | Unit tests | `go test ./...` |
 | Ageing ties to ledgers | `BOOKS_TEST_DB=postgres://…/agentlayer_e2e go test ./internal/books` after `scripts/e2e.sh` |
 | Sync, security, tenant isolation | `scripts/e2e.sh` |
-| Web API + feature parity (61 checks; parity spends a few cents on one Claude bill read) | `scripts/tests/run-web-tests.sh` |
+| Web API + feature parity (61 checks, each on a fresh demo; parity spends a few cents on one Claude bill read) | `scripts/tests/run-web-tests.sh` |
+| WhatsApp, every flow (47 checks; one Claude bill read) | `scripts/tests/run-wa-tests.sh` |
+| Approval devices: API (15) and real Chrome (10), on a fresh demo | `node scripts/tests/devices-e2e.mjs`, `node scripts/tests/ui-devices.mjs` |

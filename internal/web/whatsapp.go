@@ -234,6 +234,8 @@ func (s *Server) waHandle(ctx context.Context, msg waMsg) []waOut {
 		}
 	case prefLang != "":
 		u.Lang = prefLang
+	case msg.Type != "text" || waCommand(msg.Text):
+		u.Lang = "ta" // Tamil-first until the user writes a real sentence or picks a language
 	default:
 		u.Lang = lang
 	}

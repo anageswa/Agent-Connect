@@ -13,9 +13,11 @@ await owner("/api/login", { body: { email: "rahul@acme.test", password: "demo-ow
 await acct("/api/login", { body: { email: "priya@acme.test", password: "demo-accountant-pass" } });
 const me = (await owner("/api/me")).body, co = me.companies[0].guid;
 const kp = await crypto.webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-await owner("/api/keys", { body: { spki: b64(await crypto.webcrypto.subtle.exportKey("spki", kp.publicKey)) } });
+const spki = b64(await crypto.webcrypto.subtle.exportKey("spki", kp.publicKey));
+const reg = (await owner("/api/keys", { body: { spki, label: "Parity test" } })).body;
+if (reg.status !== "active") { console.log("  this suite needs a fresh demo (owner already has a primary device): " + JSON.stringify(reg)); process.exit(1); }
 async function approve(id) {
-  const { payload } = (await owner(`/api/drafts/${id}/payload`, { method: "POST" })).body;
+  const { payload } = (await owner(`/api/drafts/${id}/payload`, { body: { spki } })).body;
   const sig = await crypto.webcrypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kp.privateKey, new TextEncoder().encode(payload));
   return owner(`/api/drafts/${id}/approve`, { body: { signature: b64(sig) } });
 }
@@ -102,7 +104,8 @@ const hook = async (from, text, msgId, secret = "test-app-secret") => {
   const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ changes: [{ value: { messages: [{ id: msgId, from, type: "text", text: { body: text } }] } }] }] });
   const sig = "sha256=" + crypto.createHmac("sha256", secret).update(body).digest("hex");
   return (await fetch(B + "/webhooks/whatsapp", { method: "POST", headers: { "Content-Type": "application/json", "X-Hub-Signature-256": sig }, body })).status; };
-const sent = () => fs.readFileSync(SP + "/wa-sent.jsonl", "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const sent = () => fs.readFileSync(SP + "/wa-sent.jsonl", "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((m) => m.body)
+  .map((m) => (m.body.text = { body: m.body.text?.body ?? m.body.interactive?.body?.text ?? m.body.document?.caption ?? "" }, m));
 const before = sent().length;
 (await hook("919876543210", "kitna baki hai", "m0", "wrong-secret")) === 401 ? ok("forged webhook signature rejected") : bad("sig");
 await hook("919876543210", "LINK " + link.code, "m1"); await sleep(1500);

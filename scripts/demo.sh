@@ -47,8 +47,9 @@ bin/connector -tally http://127.0.0.1:19100 -ingest https://localhost:18543 -ca 
   >"$D/connector.log" 2>&1 & PIDS+=($!)
 
 COST_FLAG=""; [ "${SHOW_COST:-0}" = "1" ] && COST_FLAG="-show-cost"
+# WEB_PUBLIC_URL: address used in WhatsApp approval and statement links (hosted demo: https://demo.contextmemory.co).
 # WhatsApp (optional): set WA_APP_SECRET, WA_VERIFY_TOKEN, WA_ACCESS_TOKEN, WA_PHONE_NUMBER_ID (and WA_API_BASE for a mock) to enable.
-WEB_DATA_KEY=$(openssl rand -hex 32) WEB_SESSION_SECRET=$(openssl rand -hex 32) bin/web -addr 127.0.0.1:8080 $COST_FLAG -demo-approvers-file "$D/approvers.json" >"$D/web.log" 2>&1 & PIDS+=($!)
+WEB_PUBLIC_URL="${WEB_PUBLIC_URL:-http://127.0.0.1:8080}" WEB_DATA_KEY=$(openssl rand -hex 32) WEB_SESSION_SECRET=$(openssl rand -hex 32) bin/web -addr 127.0.0.1:8080 $COST_FLAG -demo-approvers-file "$D/approvers.json" >"$D/web.log" 2>&1 & PIDS+=($!)
 
 for i in $(seq 1 30); do grep -q '"sync cycle done"' "$D/connector.log" 2>/dev/null && break; sleep 0.5; done
 echo
