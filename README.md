@@ -119,3 +119,7 @@ Each question becomes one trace tagged with the tier that answered (cache, rules
 - Vouchers carry their bill references, so receivables and payables ageing is **bill-wise** (New Ref / Agst Ref / On Account), falling back to oldest-first only where Tally has no references. Ageing always ties to the ledger balance (`go test ./internal/books` with `BOOKS_TEST_DB` set).
 
 See `THIRD_PARTY_NOTICES.md`.
+
+## Roadmap
+
+Open work, implementation notes and past research: [docs/ROADMAP.md](docs/ROADMAP.md).

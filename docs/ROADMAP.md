@@ -1,0 +1,173 @@
+# AgentLayer roadmap and research notes
+
+Open work, with notes on how to do each item, plus a record of what has already been researched, so later updates build on it instead of starting over.
+
+Last updated: 1 Dec 2026. Status: ✅ done · 🔜 next · 📋 planned · ⏸ paused · 👤 owner task (not code).
+
+---
+
+## 0. Owner tasks (outside the code)
+
+| | Task | Notes |
+|---|---|---|
+| 👤 | **Rotate the Anthropic API key** | A key was once pasted into a chat. Create a new one in the Anthropic console, revoke the old one, and save the new one at `~/.agentlayer/anthropic_api_key` (mode 600). |
+| 👤 | Test on real TallyPrime (Windows laptop) | See §1.1 for exactly what to check. |
+| 👤 | Native Tamil speaker reviews the translations | `internal/i18n/i18n.go` (server) and `internal/web/static/i18n.js` (browser). |
+| 👤 | WhatsApp Business account | Meta Business verification, a phone number, and a permanent access token; set the `WA_*` variables (see README). |
+| 👤 | Pitch docs: fill in founder bio and raise amount | Two pitch docs on claude.ai: the AgentLayer pitch and the Memory pitch. |
+
+---
+
+## 1. Tally product
+
+### 1.1 🔜 Verify on real TallyPrime
+These have only been tested against `cmd/mocktally`:
+- Inventory lines, and Purchase Order / Sales Order import XML (`internal/posting`).
+- AlterID range filters (`$AlterID > n`) on Ledger, StockItem and Voucher collections.
+- UTF-16 requests (`Client.UTF16`). If Tally rejects them, set `UTF16=false` and compare Tamil ledger names.
+- Company counters `ALTMSTID` / `ALTVCHID` in the Company collection. Check that they move on create, edit **and delete**. If a delete doesn't bump `AltVchId`, the periodic reconcile still catches it, as long as `-reconcile-every` is above 0.
+- `BILLALLOCATIONS.LIST` inside `ALLLEDGERENTRIES.LIST`: tag names, the `BILLTYPE` text ("New Ref", "Agst Ref", "On Account", "Advance") and the `BILLCREDITPERIOD` format (we parse the digits, e.g. "30 Days").
+
+**Cross-check against:** `tally-export-config.yaml` in [tally-database-loader](https://github.com/dhananjay1405/tally-database-loader) (MIT), which has been used on real TallyPrime. Its field formulas for `trn_voucher`, `trn_accounting`, `trn_inventory` and `trn_bill` are the reference.
+
+### 1.2 🔜 Cheaper bill reading (a ladder, Opus vision last)
+Today every bill goes to Opus vision, about $0.03 each. Try the cheapest method first and fall back only when the result fails our existing checks (totals balance, CGST = SGST, the supplier matches a ledger, not a duplicate):
+1. **GST e-invoice QR code.** It's a signed JWT (from the government's invoice registration portal) holding both GSTINs, the invoice number and date, the total, the main HSN code and the IRN. Decode it in Go (a QR library plus JWT parsing), and check the signature against NIC's public key. Costs nothing and is exact.
+2. **Digital PDFs with a text layer.** Extract the text (pdftotext or a Go PDF library), then fill the fields with rules, or with Haiku as text only.
+3. **Photos and scans.** Local OCR with Tesseract (Apache-2.0), then the text goes to Haiku. About $0.0003.
+4. **Haiku vision.** `cmd/web -vision-model claude-haiku-5-5` (already a flag). Measure it first on a set of real Indian bills.
+5. **Opus vision.** Only for what fails steps 1–4.
+
+Put the ladder in `internal/assistant/bills.go`. Record which step succeeded on each bill (in a Langfuse trace and in `ai_usage`), so the success rate of each step is measured. Expected average: under $0.002 per bill.
+
+### 1.3 📋 GSTR-2B import and matching
+B2B purchase invoices that suppliers upload to the GST portal appear in the buyer's GSTR-2B. Import the JSON or Excel file, match it to Tally purchases on GSTIN + invoice number + amount, and flag bills that are missing from Tally, amounts that differ, and tax credit not yet claimed. No AI needed. It also reduces how many bills need photographing at all.
+
+### 1.4 📋 Change history and backdated-edit alerts (accumulated-memory moat)
+- Ingest currently overwrites each record. Add an `app.record_versions` table (tenant, guid, alter_id, data, received_at), written in the same transaction as the upsert in `internal/ingest/store.go`.
+- Alerts, all SQL: a voucher dated in a closed month or a filed GST period that was edited later; a party's GSTIN or bank details changed; large edits or deletions shortly after a payment.
+- Show them as a page plus a WhatsApp alert. History can't be rebuilt later, which is why it's a moat; start collecting it on day one.
+
+### 1.5 📋 Event-triggered agents and a daily WhatsApp CFO brief
+- Triggers come from the sync: a party crossing 90 days overdue, a large payment, cash forecast below a threshold, GST due on the 20th.
+- Each agent drafts a reminder or payment. It goes into the existing drafts and approvals queue and is never posted without a signature.
+- A 9am brief in the user's language. Reuse `books.Desk` and `CashForecast`, the scheduler (`app.schedules`, atomic claims) and `waSend`.
+
+### 1.6 📋 Remembering payment promises
+"Will pay on the 15th" in a WhatsApp chat or a note becomes a dated fact on that party (Haiku extraction from short text). Collections follows up when a promise is broken, and `CashForecast` uses promised dates instead of averages. Reuse the bi-temporal facts design from the memory schema (`app.mem_facts`).
+
+### 1.7 📋 Audit copilot for CAs
+- SQL checks: duplicate bills, round-figure cash payments, payments to brand-new suppliers, tax credit with no matching purchase, sudden margin drops.
+- A multi-client view for one CA, with access set per client. This is the CA sales channel.
+
+### 1.8 📋 Finer permissions — **fix the cache gap first**
+The answer cache is keyed by company and question (`cacheKey` in `internal/assistant/assistant.go`). That's safe today because every role sees the same reports. **Before** adding role-limited views (sales staff see receivables but not salaries; branch managers see their branch), add the user's access scope to the cache key, or one user's cached answer could reach someone with less access. Enforce the scopes in SQL as row-level security, not in prompts.
+
+### 1.9 📋 Answers that get cheaper over time
+Langfuse traces (§3) record which tier answered each question. Every month, mine the questions that went to the agent tier, cluster them, and turn the frequent ones into free rule templates (`internal/assistant/rules.go`). A cost-per-answer chart is investor proof.
+
+### 1.10 📋 Learned router (RouteLLM idea)
+Once Langfuse holds a few thousand real questions, train a router that picks rules, Haiku or Opus per question. [RouteLLM](https://github.com/lm-sys/RouteLLM) (Apache-2.0) reported more than 2× lower cost at the same quality. Its default router uses OpenAI embeddings; retrain with a different embedding or a small classifier, because the AI must be Claude.
+
+### 1.11 📋 MSME-Bench (evaluation)
+200+ real tasks in English, Hindi and Tamil, each scored by whether it succeeds in 8 of 8 repeated runs (the τ-bench pass^k idea). Run it in CI on prompt or model changes. It gives the pitch a reliability number.
+
+### 1.12 📋 Harden against hidden instructions in bills and messages (CaMeL pattern)
+Bills and WhatsApp text are untrusted. Already in place: drafts need a signed approval; ledgers are chosen only from real ledger names; the WhatsApp channel is read-only. Still to do: make sure no tool result from an untrusted source can trigger another tool call or action. See [CaMeL](https://arxiv.org/abs/2503.18813) (code under Apache-2.0).
+
+### 1.13 ⏸ Tamil voice notes on WhatsApp (paused: "not critical for now")
+Design is ready; no code is in the repo.
+- **Model:** AI4Bharat [indic-conformer-600m-multilingual](https://huggingface.co/ai4bharat/indic-conformer-600m-multilingual) (MIT). Its ONNX path runs on CPU with `transformers` + `torchaudio`, with no NeMo: `model(wav, "ta", "ctc")` on 16 kHz mono audio. The model page now **recommends [Indic-Transcribe](https://huggingface.co/bodhan-ai/indic-transcribe-core)** as better; evaluate that first. The Tamil-only model is `indicconformer_stt_ta_hybrid_ctc_rnnt_large` (NeMo).
+- **Gated:** the models need a Hugging Face account that accepts their terms, plus an `HF_TOKEN`. Pin the model revision, because `trust_remote_code` runs code from the repository.
+- **Sidecar** (`asr/server.py`): listens on 127.0.0.1 only and requires an `X-ASR-Token` header. ffmpeg converts WhatsApp's ogg/opus to 16 kHz WAV, with a 120 s limit.
+- **Go side:**
+  - accept `type: "audio"` in the webhook, but only for linked, rate-limited users
+  - look up the media id with `GET {WA_API_BASE}/{media-id}`, then download the url with the Bearer token
+  - allow only Meta hosts (fbsbx.com, facebook.com, whatsapp.net, fbcdn.net) and cap downloads at 16 MB
+  - transcribe, then reply with "🎙 I heard: …" before the answer
+  - add the i18n keys `wa.novoice`, `wa.voicefail` and `wa.heard`
+- **Settings:** `ASR_URL`, `ASR_TOKEN`, `ASR_LANG` (default `ta`).
+
+### 1.14 📋 Beyond Tally: other ERPs and CRMs
+Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge pattern: outbound-only, idempotent batches, AlterID-style watermarks. For cloud SaaS, consider:
+- [Nango](https://github.com/NangoHQ/nango) for OAuth and syncs
+- [Airbyte](https://github.com/airbytehq/airbyte) connectors
+
+**Licence warning:** both main repos use the **Elastic License 2.0**. Self-hosting them internally is fine; offering their features to customers *as a hosted service* is restricted, so get a legal review. Airbyte's individual connectors may be MIT; check per connector.
+
+---
+
+## 2. Organisation memory (a separate product; pitch doc exists)
+
+✅ **Done:** schema v0.4 in `internal/db/schema.sql`: `app.mem_*` tables under forced row-level security.
+
+📋 **To build**, in order:
+1. `internal/memory`:
+   - ingest documents with their access lists
+   - map structured records with code (no AI)
+   - triage text and extract with Haiku
+   - bi-temporal supersession (`valid_from` / `valid_to` / `superseded_by`)
+2. `internal/connectors`: Slack, Gmail, Google Drive, HubSpot, Jira, file upload (token first, then OAuth).
+3. **Access-aware search.** A fact is visible only if the user can see at least one of its source documents (`source_doc_ids` against `mem_docs.acl`), enforced in SQL.
+4. `POST /v1/context/search` and MCP memory tools; memory tools inside the Tally assistant.
+5. Agents with schedule and event triggers; actions go to `mem_actions`, which needs approval.
+6. Meeting transcript ingestion.
+7. UI pages: Memory, Connections, Agents, Actions, Meetings, with Tamil and Hindi strings.
+8. End-to-end tests against mock providers.
+
+**Design references** (borrow the ideas, keep Postgres):
+- [Graphiti](https://github.com/getzep/graphiti) (Apache-2.0): bi-temporal knowledge graph
+- [Mem0](https://github.com/mem0ai/mem0) (Apache-2.0): cheap fact consolidation
+- [HippoRAG](https://github.com/OSU-NLP-Group/HippoRAG) (MIT): graph-based retrieval
+- [LLMLingua](https://github.com/microsoft/LLMLingua) (MIT): compress long documents before Claude. Not worth it for Tally's short prompts, but useful here.
+- Onyx: its permission sync is enterprise-licensed. Don't copy it; build our own access lists.
+
+---
+
+## 3. Platform
+
+| | Item | Notes |
+|---|---|---|
+| ✅ | Langfuse tracing (`internal/telemetry`) | OTLP/HTTP JSON to `/api/public/otel/v1/traces` with header `x-langfuse-ingestion-version: 4`. The older `/api/public/ingestion` batch API is no longer the documented path. No content by default. |
+| 🔜 | Test against a real self-hosted Langfuse | Langfuse's docker compose; check traces, costs and tier tags appear; build a "cost per answer by month" dashboard. Only tested against a capture server so far. |
+| 📋 | Cloud deployment | Follow the deployment prompt prepared earlier: managed Postgres, TLS, secrets in a secret manager, connector installer for Windows. |
+| 📋 | Ageing by due date | Bill-wise ageing currently ages from the bill date; `OpenBill.Due` (credit period) is stored but not yet used for "overdue by" views. |
+
+---
+
+## 4. Research already done (don't repeat it)
+
+**Licences checked** (Dec 2026):
+
+| Project | Licence | Commercial use |
+|---|---|---|
+| tally-database-loader | MIT | ✅ (credited in THIRD_PARTY_NOTICES.md) |
+| Langfuse | MIT core; `/ee` proprietary | ✅ core only |
+| AI4Bharat IndicConformer | MIT (models gated on Hugging Face) | ✅ |
+| RouteLLM, Graphiti, Mem0, CaMeL | Apache-2.0 | ✅ |
+| LLMLingua, HippoRAG | MIT | ✅ |
+| Nango, Airbyte | Elastic License 2.0 | ⚠️ not as a hosted service without legal review |
+| Tesseract OCR | Apache-2.0 | ✅ |
+
+**Papers and benchmarks referenced:**
+- Benchmarks: CRMArena / CRMArena-Pro, τ-bench (pass^k), TheAgentCompany, Spider 2.0
+- Knowledge graphs and memory: the Sequeda knowledge-graph accuracy study, Zep/Graphiti, HippoRAG, Mem0
+- Safety: CaMeL
+- Indian-language evaluation: MILU
+- Cost: RouteLLM, FrugalGPT, LLMLingua
+
+**Decisions already made:**
+- Claude is the AI (Opus 5.5 for analysis, Haiku 5.5 for classification and extraction).
+- Cost display is optional and **off by default**.
+- Language: replies follow the user's language (Tanglish → Tamil script; Hinglish → Devanagari). Tamil-first launch.
+- Rules and SQL before AI; every write needs a signed maker-checker approval; tenant isolation through forced row-level security.
+- No reverse engineering of competitors (Riko's EULA forbids it); use their public docs.
+
+## 5. How to test
+
+| What | Command |
+|---|---|
+| Unit tests | `go test ./...` |
+| Ageing ties to ledgers | `BOOKS_TEST_DB=postgres://…/agentlayer_e2e go test ./internal/books` after `scripts/e2e.sh` |
+| Sync, security, tenant isolation | `scripts/e2e.sh` |
+| Web API + feature parity (61 checks; parity spends a few cents on one Claude bill read) | `scripts/tests/run-web-tests.sh` |
