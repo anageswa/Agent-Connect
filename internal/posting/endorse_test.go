@@ -83,7 +83,11 @@ func TestResolveDeviceEndorsement(t *testing.T) {
 	bad("forged endorsement signature", phone.id, payload(endorse(good, stranger)), "signature invalid")
 	bad("other tenant", phone.id, payload(endorse(func() Endorsement { e := good; e.TenantID = "t2"; return e }(), root)), "different tenant")
 	bad("other person", phone.id, func() Payload { p := payload(endorse(good, root)); p.ApproverID = "u2"; return p }(), "someone else")
-	bad("swapped device key", stranger.id, func() Payload { p := payload(endorse(good, root)); p.KeyID, p.DeviceSPKI = stranger.id, stranger.spki; return p }(), "does not match")
+	bad("swapped device key", stranger.id, func() Payload {
+		p := payload(endorse(good, root))
+		p.KeyID, p.DeviceSPKI = stranger.id, stranger.spki
+		return p
+	}(), "does not match")
 	bad("expired", phone.id, payload(endorse(func() Endorsement { e := good; e.ExpiresAt = now.Add(-time.Hour).Format(time.RFC3339); return e }(), root)), "expired")
 	bad("wrong type", phone.id, payload(endorse(func() Endorsement { e := good; e.Type = "anything"; return e }(), root)), "unsupported")
 }
