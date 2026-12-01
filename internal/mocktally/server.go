@@ -176,8 +176,16 @@ func (s *Server) export(root *tally.Node) string {
 	b.WriteString(`<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY><DESC></DESC><DATA><COLLECTION>`)
 	if typ == "COMPANY" {
 		for _, c := range s.companies {
-			fmt.Fprintf(&b, `<COMPANY NAME="%s"><NAME>%s</NAME><GUID TYPE="String">%s</GUID><BOOKSFROM TYPE="Date">%s</BOOKSFROM></COMPANY>`,
-				tally.Esc(c.Name), tally.Esc(c.Name), c.GUID, c.BooksFrom)
+			var mst, vch int64
+			for _, o := range c.objects {
+				if o.Tag == "VOUCHER" {
+					vch = max(vch, o.AlterID)
+				} else {
+					mst = max(mst, o.AlterID)
+				}
+			}
+			fmt.Fprintf(&b, `<COMPANY NAME="%s"><NAME>%s</NAME><GUID TYPE="String">%s</GUID><BOOKSFROM TYPE="Date">%s</BOOKSFROM><ALTMSTID TYPE="Number"> %d</ALTMSTID><ALTVCHID TYPE="Number"> %d</ALTVCHID></COMPANY>`,
+				tally.Esc(c.Name), tally.Esc(c.Name), c.GUID, c.BooksFrom, mst, vch)
 		}
 		b.WriteString(`</COLLECTION></DATA></BODY></ENVELOPE>`)
 		return b.String()

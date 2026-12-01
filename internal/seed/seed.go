@@ -36,6 +36,15 @@ type Voucher struct {
 	Key, Type, Date, Number, Party, Narration string
 	Entries                                   []Entry
 	Inventory                                 []Inv
+	Bills                                     []Bill // bill-wise references on the party's entry
+}
+
+// Bill is a Tally BILLALLOCATIONS line: "New Ref" raises a bill, "Agst Ref"
+// settles one, "On Account" is an unallocated payment.
+type Bill struct {
+	Ledger, Name, Type string
+	Amount             float64 // same sign as the ledger entry
+	CreditDays         int
 }
 
 type StockItem struct {
@@ -117,7 +126,8 @@ func Generate(from, to time.Time, educational bool, perDay int, seed int64, inve
 		stock[it.Name] = it.OpeningQty
 	}
 	type gstAcc struct{ outC, outS, inC, inS float64 }
-	gstBy := map[string]*gstAcc{} // by YYYYMM
+	gstBy := map[string]*gstAcc{}    // by YYYYMM
+	openRefs := map[string][]*Bill{} // party -> bills not yet fully settled
 	acc := func(t time.Time) *gstAcc {
 		k := t.Format("200601")
 		if gstBy[k] == nil {
@@ -145,6 +155,7 @@ func Generate(from, to time.Time, educational bool, perDay int, seed int64, inve
 				v.Key = fmt.Sprintf("%s-%03d", ds, seq)
 				v.Date = ds
 				v.Number = next(v.Type)
+				v.Bills = billRefs(v, openRefs)
 				v.Narration = strings.TrimSpace(v.Narration + " [seed:" + v.Key + "]")
 				if !inventory {
 					v.Inventory = nil
@@ -249,8 +260,18 @@ func VoucherXML(v Voucher) string {
 		if e.Amount < 0 {
 			pos = "Yes"
 		}
-		fmt.Fprintf(&b, `<ALLLEDGERENTRIES.LIST><LEDGERNAME>%s</LEDGERNAME><ISDEEMEDPOSITIVE>%s</ISDEEMEDPOSITIVE><AMOUNT>%.2f</AMOUNT></ALLLEDGERENTRIES.LIST>`,
+		fmt.Fprintf(&b, `<ALLLEDGERENTRIES.LIST><LEDGERNAME>%s</LEDGERNAME><ISDEEMEDPOSITIVE>%s</ISDEEMEDPOSITIVE><AMOUNT>%.2f</AMOUNT>`,
 			tally.Esc(e.Ledger), pos, e.Amount)
+		for _, bl := range v.Bills {
+			if bl.Ledger == e.Ledger {
+				fmt.Fprintf(&b, `<BILLALLOCATIONS.LIST><NAME>%s</NAME><BILLTYPE>%s</BILLTYPE><AMOUNT>%.2f</AMOUNT>`, tally.Esc(bl.Name), bl.Type, bl.Amount)
+				if bl.CreditDays > 0 {
+					fmt.Fprintf(&b, `<BILLCREDITPERIOD>%d Days</BILLCREDITPERIOD>`, bl.CreditDays)
+				}
+				b.WriteString(`</BILLALLOCATIONS.LIST>`)
+			}
+		}
+		b.WriteString(`</ALLLEDGERENTRIES.LIST>`)
 	}
 	for _, i := range v.Inventory { // qty sign: + inward (purchase), - outward (sale)
 		fmt.Fprintf(&b, `<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>%s</STOCKITEMNAME><ACTUALQTY>%.0f Nos</ACTUALQTY><RATE>%.2f/Nos</RATE><AMOUNT>%.2f</AMOUNT></ALLINVENTORYENTRIES.LIST>`,
@@ -336,4 +357,47 @@ func Apply(ctx context.Context, c *tally.Client, company string, p Plan, chunk i
 		log.Info("vouchers", "imported", rep.VouchersCreated, "of", len(todo))
 	}
 	return rep, nil
+}
+
+// billRefs makes Tally-style bill allocations: sales and purchases raise a
+// bill named after the voucher number (30 days credit); receipts and payments
+// settle the party's oldest open bills, and any excess stays On Account.
+func billRefs(v Voucher, open map[string][]*Bill) []Bill {
+	if v.Party == "" {
+		return nil
+	}
+	var amt float64
+	for _, e := range v.Entries {
+		if e.Ledger == v.Party {
+			amt += e.Amount
+		}
+	}
+	if amt == 0 {
+		return nil
+	}
+	switch v.Type {
+	case "Sales", "Purchase":
+		b := &Bill{Ledger: v.Party, Name: v.Number, Type: "New Ref", Amount: amt, CreditDays: 30}
+		open[v.Party] = append(open[v.Party], &Bill{Name: v.Number, Amount: math.Abs(amt)})
+		return []Bill{*b}
+	case "Receipt", "Payment":
+		left, sign := math.Abs(amt), math.Copysign(1, amt)
+		var out []Bill
+		q := open[v.Party]
+		for len(q) > 0 && left > 0.005 {
+			take := math.Min(left, q[0].Amount)
+			out = append(out, Bill{Ledger: v.Party, Name: q[0].Name, Type: "Agst Ref", Amount: sign * take})
+			q[0].Amount -= take
+			left -= take
+			if q[0].Amount <= 0.005 {
+				q = q[1:]
+			}
+		}
+		open[v.Party] = q
+		if left > 0.005 {
+			out = append(out, Bill{Ledger: v.Party, Name: "", Type: "On Account", Amount: sign * left})
+		}
+		return out
+	}
+	return nil
 }

@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
+
+	"agentlayer/internal/telemetry"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
@@ -80,11 +83,15 @@ func (c *Claude) call(ctx context.Context, p anthropic.BetaMessageNewParams, cos
 		p.Fallbacks = anthropic.BetaFallbacksParamOfDefault()
 		p.Betas = append(p.Betas, anthropic.AnthropicBetaServerSideFallback2026_07_01)
 	}
+	start, before := time.Now(), cost.USD
 	msg, err := c.client.Beta.Messages.New(ctx, p)
 	if err != nil {
+		telemetry.Generation(ctx, "claude", p.Model, start, telemetry.Usage{}, 0, err)
 		return nil, fmt.Errorf("claude: %w", err)
 	}
 	cost.add(p.Model, msg.Usage)
+	telemetry.Generation(ctx, "claude", p.Model, start, telemetry.Usage{Input: msg.Usage.InputTokens, Output: msg.Usage.OutputTokens,
+		CacheRead: msg.Usage.CacheReadInputTokens, CacheWrite: msg.Usage.CacheCreationInputTokens}, cost.USD-before, nil)
 	return msg, nil
 }
 

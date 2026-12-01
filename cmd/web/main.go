@@ -6,6 +6,7 @@
 package main
 
 import (
+	"agentlayer/internal/telemetry"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -34,6 +35,10 @@ func main() {
 	vision := flag.String("vision-model", assistant.DefaultModels.Vision, "Claude model for reading bills (images and PDFs)")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if tr := telemetry.Init(telemetry.FromEnv(), log); tr != nil {
+		defer tr.Close() // flush buffered traces on shutdown
+		log.Info("AI tracing to Langfuse enabled", "host", os.Getenv("LANGFUSE_HOST"), "capture_content", os.Getenv("LANGFUSE_CAPTURE_CONTENT") == "1")
+	}
 
 	dsn := os.Getenv("WEB_DATABASE_URL")
 	if dsn == "" {

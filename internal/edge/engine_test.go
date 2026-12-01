@@ -194,3 +194,33 @@ func mustGet(t *testing.T, u string) {
 	}
 	resp.Body.Close()
 }
+
+// Tally's company counters (AltMstId/AltVchId) let an idle cycle skip every
+// per-kind export, and an edit to one voucher re-syncs only vouchers.
+func TestChangeCountersSkipUnchangedKinds(t *testing.T) {
+	srv, c, _ := setup(t)
+	ctx := context.Background()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mem := newMem()
+	st, _ := LoadState(filepath.Join(t.TempDir(), "state.json"))
+	eng := NewEngine(Config{DeviceID: "test-dev", WindowSize: 40}, c, mem, st, log)
+	if _, err := eng.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := eng.RunOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.SkippedUnchanged != len(tally.KindOrder) || sum.Batches != 0 {
+		t.Fatalf("idle cycle should skip all %d kinds, got %+v", len(tally.KindOrder), sum)
+	}
+	vchs, _ := c.Export(ctx, "Agent Demo Pvt Ltd", tally.Kinds["voucher"], []string{"GUID"}, "")
+	mustGet(t, srv.URL+"/__mock/alter?"+url.Values{"company": {"Agent Demo Pvt Ltd"}, "guid": {vchs[2].GUID}, "narration": {"changed"}}.Encode())
+	sum, err = eng.RunOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Accepted != 1 || sum.SkippedUnchanged != len(tally.KindOrder)-1 {
+		t.Fatalf("after one voucher edit want accepted=1 and masters skipped, got %+v", sum)
+	}
+}

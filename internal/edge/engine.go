@@ -38,6 +38,7 @@ type Config struct {
 
 type Summary struct {
 	Companies, Batches, Accepted, Stale, Duplicates, Tombstoned int
+	SkippedUnchanged                                            int // kinds skipped because Tally's change counters didn't move
 }
 
 type Engine struct {
@@ -70,10 +71,17 @@ func (e *Engine) RunOnce(ctx context.Context) (Summary, error) {
 			continue
 		}
 		sum.Companies++
+		seenMst, seenVch := e.state.Watermark(c.GUID, "_altmst"), e.state.Watermark(c.GUID, "_altvch")
 		for _, kn := range e.cfg.Kinds {
 			k, ok := tally.Kinds[kn]
 			if !ok {
 				return sum, fmt.Errorf("unknown kind %q", kn)
+			}
+			// One cheap counter read replaces an export per kind when nothing changed.
+			if !reconcile && c.AltMst > 0 && c.AltVch > 0 &&
+				((kn == "voucher" && c.AltVch == seenVch) || (kn != "voucher" && c.AltMst == seenMst)) {
+				sum.SkippedUnchanged++
+				continue
 			}
 			if err := e.syncKind(ctx, c, k, &sum); err != nil {
 				return sum, fmt.Errorf("%s/%s: %w", c.Name, kn, err)
@@ -84,6 +92,9 @@ func (e *Engine) RunOnce(ctx context.Context) (Summary, error) {
 				}
 			}
 		}
+		// Every kind for this company synced: remember Tally's counters.
+		e.state.SetWatermark(c.GUID, "_altmst", c.AltMst)
+		e.state.SetWatermark(c.GUID, "_altvch", c.AltVch)
 	}
 	e.state.Cycles++
 	return sum, e.state.Save()

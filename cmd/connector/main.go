@@ -97,7 +97,7 @@ func main() {
 		switch {
 		case err == nil:
 			log.Info("sync cycle done", "companies", sum.Companies, "batches", sum.Batches, "accepted", sum.Accepted,
-				"stale", sum.Stale, "duplicates", sum.Duplicates, "tombstoned", sum.Tombstoned, "ms", time.Since(start).Milliseconds())
+				"stale", sum.Stale, "duplicates", sum.Duplicates, "tombstoned", sum.Tombstoned, "unchanged_skipped", sum.SkippedUnchanged, "ms", time.Since(start).Milliseconds())
 			backoff = 30 * time.Second
 		case errors.As(err, &perm) && (perm.Status == 401 || perm.Status == 403):
 			fatal(log, fmt.Errorf("device not authorised (revoked or unregistered): %w", err))

@@ -8,6 +8,7 @@
 package tally
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"agentlayer/internal/proto"
 )
@@ -37,21 +39,24 @@ var Kinds = map[string]Kind{
 		[]string{"GUID", "MASTERID", "ALTERID", "NAME", "PARENT", "BASEUNITS", "OPENINGBALANCE", "OPENINGRATE", "OPENINGVALUE", "CLOSINGBALANCE", "CLOSINGVALUE"}},
 	"voucher": {"voucher", "Voucher", "VOUCHER",
 		[]string{"GUID", "MASTERID", "ALTERID", "DATE", "VOUCHERTYPENAME", "VOUCHERNUMBER", "PARTYLEDGERNAME", "NARRATION",
-			"ISCANCELLED", "ISOPTIONAL", "ALLLEDGERENTRIES.LEDGERNAME", "ALLLEDGERENTRIES.AMOUNT", "ALLLEDGERENTRIES.ISDEEMEDPOSITIVE",
-			"ALLINVENTORYENTRIES.STOCKITEMNAME", "ALLINVENTORYENTRIES.ACTUALQTY", "ALLINVENTORYENTRIES.RATE", "ALLINVENTORYENTRIES.AMOUNT"}},
+			// Whole sub-collections (incl. nested BILLALLOCATIONS), as proven by tally-database-loader (MIT).
+			"ISCANCELLED", "ISOPTIONAL", "REFERENCE", "ALLLEDGERENTRIES", "ALLINVENTORYENTRIES"}},
 }
 
 // KindOrder syncs masters before vouchers so references resolve downstream.
 var KindOrder = []string{"group", "ledger", "stockitem", "voucher"}
 
 type Client struct {
+	// UTF16 sends requests as UTF-16LE, the encoding TallyPrime handles most
+	// reliably for non-ASCII names (Tamil, ₹), per tally-database-loader (MIT).
+	UTF16            bool
 	URL              string
 	HTTP             *http.Client
 	MaxResponseBytes int64
 }
 
 func New(url string) *Client {
-	return &Client{URL: url, HTTP: &http.Client{Timeout: 5 * time.Minute}, MaxResponseBytes: 512 << 20}
+	return &Client{URL: url, UTF16: true, HTTP: &http.Client{Timeout: 5 * time.Minute}, MaxResponseBytes: 512 << 20}
 }
 
 // Error is a business error reported by Tally inside a 200 response.
@@ -60,11 +65,15 @@ type Error struct{ Messages []string }
 func (e *Error) Error() string { return "tally: " + strings.Join(e.Messages, "; ") }
 
 func (c *Client) post(ctx context.Context, body string) (*Node, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL, strings.NewReader(body))
+	payload, ctype := []byte(body), "text/xml; charset=utf-8"
+	if c.UTF16 {
+		payload, ctype = encodeUTF16LE(body), "text/xml;charset=utf-16"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	req.Header.Set("Content-Type", ctype)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("tally: %w", err)
@@ -127,10 +136,25 @@ func exportCollection(company, tdlType string, fetch []string, filter string) st
 	return b.String()
 }
 
-type Company struct{ Name, GUID, BooksFrom string }
+// Company carries Tally's company-level change counters: AltMstId grows when
+// any master changes, AltVchId when any voucher changes. Comparing them with
+// the last sync lets the connector skip unchanged data with one cheap call.
+type Company struct {
+	Name, GUID, BooksFrom string
+	AltMst, AltVch        int64
+}
+
+func encodeUTF16LE(s string) []byte {
+	u := utf16.Encode([]rune(s))
+	out := make([]byte, 2*len(u))
+	for i, v := range u {
+		out[2*i], out[2*i+1] = byte(v), byte(v>>8)
+	}
+	return out
+}
 
 func (c *Client) Companies(ctx context.Context) ([]Company, error) {
-	root, err := c.post(ctx, exportCollection("", "Company", []string{"NAME", "GUID", "BOOKSFROM"}, ""))
+	root, err := c.post(ctx, exportCollection("", "Company", []string{"NAME", "GUID", "BOOKSFROM", "ALTMSTID", "ALTVCHID"}, ""))
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +164,8 @@ func (c *Client) Companies(ctx context.Context) ([]Company, error) {
 	var out []Company
 	for _, n := range root.FindAll("COMPANY") {
 		f := ToFields(n)
-		co := Company{Name: NameOf(f), GUID: n.ChildText("GUID"), BooksFrom: n.ChildText("BOOKSFROM")}
+		co := Company{Name: NameOf(f), GUID: n.ChildText("GUID"), BooksFrom: n.ChildText("BOOKSFROM"),
+			AltMst: atoi(n.ChildText("ALTMSTID")), AltVch: atoi(n.ChildText("ALTVCHID"))}
 		if co.Name != "" && co.GUID != "" {
 			out = append(out, co)
 		}

@@ -27,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"agentlayer/internal/books"
+	"agentlayer/internal/telemetry"
 )
 
 // Scoped runs fn in a short transaction scoped to one tenant (RLS). The
@@ -89,6 +90,8 @@ func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
 	if q == "" {
 		return Answer{}, errors.New("empty question")
 	}
+	ctx, tr := telemetry.Start(ctx, "ask", r.TenantID, r.UserID, "", q)
+	defer tr.End("none", 0, nil) // no-op when record() already closed it
 	var version string
 	if err := a.DB(ctx, func(tx pgx.Tx) error {
 		var err error
@@ -223,6 +226,7 @@ func (a *Assistant) record(ctx context.Context, r Request, tier string, c *Cost)
 	if c == nil {
 		c = &Cost{}
 	}
+	telemetry.FromContext(ctx).End(tier, c.USD, nil)
 	_ = a.DB(ctx, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `INSERT INTO app.ai_usage (tenant_id, user_id, tier, model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, usd)
 			VALUES (current_setting('app.tenant_id')::uuid, NULLIF($1,'')::uuid, $2, NULLIF($3,''), $4, $5, $6, $7, $8)`,

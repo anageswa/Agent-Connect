@@ -99,3 +99,23 @@ and Haiku (with ledger names as an enum) only when rules can't tell. Cost displa
 | Mobile | Installable PWA (manifest + app-shell service worker; financial data never cached) | Native apps: not built |
 
 Verify on real Tally: Purchase vouchers with `REFERENCE`, Sales Order XML with item lines, and inventory lines in accounting view.
+
+## AI tracing with Langfuse (optional)
+
+Run a self-hosted Langfuse (MIT core) and set these on `cmd/web`:
+
+| Variable | Meaning |
+|---|---|
+| `LANGFUSE_HOST` | e.g. `http://langfuse.internal:3000` |
+| `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | project API keys |
+| `LANGFUSE_CAPTURE_CONTENT` | `1` to include question text. **Off by default**: only model, tokens, cost, latency, tier and opaque ids are sent |
+
+Each question becomes one trace tagged with the tier that answered (cache, rules, classifier, agent), with every Claude call as a child generation. Export is asynchronous and best-effort: Langfuse being slow or down never affects answers.
+
+## Tally sync improvements (from tally-database-loader, MIT)
+
+- Requests go to Tally as UTF-16, which handles Tamil and ₹ names most reliably.
+- Each cycle first reads Tally's company change counters; unchanged masters or vouchers are skipped without an export.
+- Vouchers carry their bill references, so receivables and payables ageing is **bill-wise** (New Ref / Agst Ref / On Account), falling back to oldest-first only where Tally has no references. Ageing always ties to the ledger balance (`go test ./internal/books` with `BOOKS_TEST_DB` set).
+
+See `THIRD_PARTY_NOTICES.md`.
