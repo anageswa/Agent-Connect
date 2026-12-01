@@ -424,3 +424,175 @@ GRANT SELECT (totp_secret_enc, totp_last_step, wa_code_hash) ON app.users TO web
 GRANT UPDATE (totp_secret_enc, totp_enabled, totp_last_step, wa_phone, wa_pending_phone, wa_code_hash, wa_code_expires) ON app.users TO web_app;
 
 RESET ROLE;
+
+-- ===================== Organisation memory (v0.4) =====================
+-- Permission model: every document carries the access list of its source
+-- system as principals ('user:<email>', 'group:<id>', 'tenant:*'). A fact is
+-- visible to a user only if at least one supporting document is. Checked in SQL
+-- at query time, on top of tenant RLS.
+SET ROLE agentlayer_owner;
+
+CREATE TABLE IF NOT EXISTS app.mem_connections (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES app.tenants(id),
+  kind         text NOT NULL CHECK (kind IN ('slack','gmail','gdrive','hubspot','jira','files')),
+  name         text NOT NULL,
+  base_url     text,                       -- override for self-hosted tools and tests
+  secret_enc   text,                       -- AES-GCM encrypted token(s); never returned to clients
+  status       text NOT NULL DEFAULT 'active' CHECK (status IN ('active','error','paused')),
+  last_error   text,
+  cursor       jsonb NOT NULL DEFAULT '{}',
+  last_sync_at timestamptz,
+  created_by   uuid REFERENCES app.users(id),
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS app.mem_groups (       -- source groups (channels, shared drives, projects) and their members
+  tenant_id uuid NOT NULL REFERENCES app.tenants(id),
+  id        text NOT NULL,                  -- e.g. 'slack:C123'
+  name      text NOT NULL,
+  members   text[] NOT NULL DEFAULT '{}',   -- lower-case emails
+  PRIMARY KEY (tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS app.mem_docs (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id     uuid NOT NULL REFERENCES app.tenants(id),
+  connection_id uuid REFERENCES app.mem_connections(id) ON DELETE CASCADE,
+  source        text NOT NULL,              -- slack | gmail | gdrive | hubspot | jira | files | meeting
+  external_id   text NOT NULL,
+  kind          text NOT NULL,              -- message | email | document | deal | ticket | meeting | file
+  title         text NOT NULL DEFAULT '',
+  url           text,
+  author        text,
+  body          text NOT NULL DEFAULT '',
+  acl           text[] NOT NULL,            -- principals allowed to see it
+  occurred_at   timestamptz NOT NULL,
+  content_hash  text NOT NULL,
+  extracted_at  timestamptz,                -- facts derived (null = pending)
+  deleted_at    timestamptz,
+  tsv           tsvector GENERATED ALWAYS AS (to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(body,''))) STORED,
+  UNIQUE (tenant_id, source, external_id)
+);
+CREATE INDEX IF NOT EXISTS mem_docs_tsv ON app.mem_docs USING gin (tsv);
+CREATE INDEX IF NOT EXISTS mem_docs_acl ON app.mem_docs USING gin (acl);
+CREATE INDEX IF NOT EXISTS mem_docs_pending ON app.mem_docs (tenant_id) WHERE extracted_at IS NULL AND deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS app.mem_entities (
+  id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES app.tenants(id),
+  type      text NOT NULL CHECK (type IN ('person','account','project','deal','ticket','topic')),
+  name      text NOT NULL,
+  keys      text[] NOT NULL DEFAULT '{}',   -- emails, domains, GSTINs, issue keys, CRM ids (lower-case)
+  attrs     jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, type, name)
+);
+CREATE INDEX IF NOT EXISTS mem_entities_keys ON app.mem_entities USING gin (keys);
+CREATE INDEX IF NOT EXISTS mem_entities_name ON app.mem_entities (tenant_id, lower(name));
+
+-- Bi-temporal facts: valid_from/valid_to = when it was true in the world;
+-- recorded_at = when we learned it. A newer value of a single-valued
+-- predicate closes the older one (superseded_by), never deletes it.
+CREATE TABLE IF NOT EXISTS app.mem_facts (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id     uuid NOT NULL REFERENCES app.tenants(id),
+  subject_id    uuid NOT NULL REFERENCES app.mem_entities(id) ON DELETE CASCADE,
+  predicate     text NOT NULL,
+  object_text   text NOT NULL,
+  object_id     uuid REFERENCES app.mem_entities(id) ON DELETE SET NULL,
+  statement     text NOT NULL,
+  valid_from    timestamptz NOT NULL,
+  valid_to      timestamptz,
+  recorded_at   timestamptz NOT NULL DEFAULT now(),
+  source_doc_ids uuid[] NOT NULL,
+  method        text NOT NULL CHECK (method IN ('structured','ai')),
+  superseded_by uuid
+);
+CREATE INDEX IF NOT EXISTS mem_facts_subject ON app.mem_facts (tenant_id, subject_id, predicate) WHERE valid_to IS NULL;
+CREATE INDEX IF NOT EXISTS mem_facts_docs ON app.mem_facts USING gin (source_doc_ids);
+
+CREATE TABLE IF NOT EXISTS app.mem_agents (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES app.tenants(id),
+  name         text NOT NULL,
+  instructions text NOT NULL CHECK (length(instructions) <= 4000),
+  trigger      jsonb NOT NULL,              -- {"type":"schedule","weekdays":[1..5],"hour":9} | {"type":"event","source":"hubspot","event":"deal.stage_changed"}
+  actions      text[] NOT NULL DEFAULT '{}', -- allowed action kinds, e.g. {'slack.post'}
+  auto_approve text[] NOT NULL DEFAULT '{}', -- subset that runs without human approval (low-risk only)
+  model        text NOT NULL DEFAULT 'claude-opus-5-5',
+  run_as       uuid NOT NULL REFERENCES app.users(id), -- agents see only what this user can see
+  enabled      boolean NOT NULL DEFAULT true,
+  last_run_at  timestamptz,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS app.mem_agent_runs (
+  id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id  uuid NOT NULL REFERENCES app.tenants(id),
+  agent_id   uuid NOT NULL REFERENCES app.mem_agents(id) ON DELETE CASCADE,
+  reason     text NOT NULL,
+  status     text NOT NULL,
+  output     text,
+  cost_usd   numeric(12,6) NOT NULL DEFAULT 0,
+  started_at timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS app.mem_actions (    -- outbound writes proposed by agents/meetings
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id   uuid NOT NULL REFERENCES app.tenants(id),
+  run_id      uuid REFERENCES app.mem_agent_runs(id) ON DELETE SET NULL,
+  kind        text NOT NULL CHECK (kind IN ('slack.post','jira.create','hubspot.update_deal','email.draft')),
+  summary     text NOT NULL,
+  payload     jsonb NOT NULL,
+  status      text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','done','failed')),
+  decided_by  uuid REFERENCES app.users(id),
+  decided_at  timestamptz,
+  result      text,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS app.mem_events (     -- change events that can trigger agents
+  id         bigserial,
+  tenant_id  uuid NOT NULL,
+  source     text NOT NULL,
+  event      text NOT NULL,
+  detail     jsonb NOT NULL DEFAULT '{}',
+  at         timestamptz NOT NULL DEFAULT now(),
+  handled    boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (tenant_id, id)
+);
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['mem_connections','mem_groups','mem_docs','mem_entities','mem_facts','mem_agents','mem_agent_runs','mem_actions','mem_events'] LOOP
+    EXECUTE format('ALTER TABLE app.%I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE app.%I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON app.%I', t);
+    EXECUTE format($p$CREATE POLICY tenant_isolation ON app.%I
+      USING      (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+      WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)$p$, t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY['mem_connections','mem_agents','mem_events'] LOOP  -- background workers list work across tenants
+    EXECUTE format('DROP POLICY IF EXISTS owner_lookup ON app.%I', t);
+    EXECUTE format('CREATE POLICY owner_lookup ON app.%I FOR SELECT TO agentlayer_owner USING (true)', t);
+  END LOOP;
+END $$;
+
+-- Background work discovery (tenant ids only; the work itself runs tenant-scoped).
+CREATE OR REPLACE FUNCTION app.mem_work_tenants()
+RETURNS TABLE (tenant_id uuid)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  SELECT DISTINCT tenant_id FROM app.mem_connections WHERE status = 'active'
+  UNION SELECT DISTINCT tenant_id FROM app.mem_agents WHERE enabled
+$$;
+REVOKE ALL ON FUNCTION app.mem_work_tenants() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.mem_work_tenants() TO web_app;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.mem_connections, app.mem_groups, app.mem_docs, app.mem_entities, app.mem_facts,
+  app.mem_agents, app.mem_agent_runs, app.mem_actions, app.mem_events TO web_app;
+GRANT USAGE ON SEQUENCE app.mem_events_id_seq TO web_app;
+
+RESET ROLE;
