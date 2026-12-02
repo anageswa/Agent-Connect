@@ -194,6 +194,19 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
 - When reading fails, the message says what was missing: the amount, the direction (paid or received) or the party.
 - Tests: `go test ./internal/assistant -run Draft`.
 
+### 1.20 ✅ Drafting never guesses a party; the preview is editable (2 Dec 2026)
+- Found in testing: "Paid Khan Enterprises 12000 for Steel from HDFC" was drafted to **Bharat Steel Supplies**, because the rules matched one shared word ("Steel", the item bought).
+- Rules now accept a party only if every distinctive word of its ledger name is in the note, with a one-letter typo allowed (`books.MatchLedgerAll`).
+- The AI may now answer "not in the ledger list" and can't be pushed into a substitute. The preview then says *"Khan Enterprises" isn't a ledger in Tally… Did you mean Khan Hardware?*, in English, Hindi or Tamil.
+- **Ledger suggestions while typing.** Matching Tally ledgers appear as chips, matched from the start of the name (or a two-word phrase). Nothing is suggested for the amount or after "for".
+- **Editable preview.** Type, date, amount, party and bank can be changed. Each change is re-checked live through `POST /api/drafts/check`, and submit is disabled while there's an error. The server re-validates on submit and re-derives the party from the entries. The audit trail records `edited: true`.
+- Also fixed:
+  - `/api/ledgers` returned `Name`/`Group`, so the bank reco, quotes and report ledger pickers were empty.
+  - Long ledger names, and the quote form, made phone pages scroll sideways.
+  - The install-bar icon had no size, so it filled the page.
+- Tests: `go test ./internal/assistant ./internal/books`, `scripts/tests/ui-drafting.mjs` (24 checks), and `ui-layouts.mjs`, which now covers every screen, the report ledger tab and oversized icons.
+- Demo videos: `scripts/demo-videos.sh [out-dir] [devices] [langs]` records the dark-mode feature walk-through per form factor and language (`scripts/demo-video.mjs`).
+
 ## 2. Organisation memory (a separate product; pitch doc exists)
 
 ✅ **Done:** schema v0.4 in `internal/db/schema.sql`: `app.mem_*` tables under forced row-level security.

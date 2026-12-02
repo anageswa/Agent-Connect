@@ -26,7 +26,8 @@ for (const name of only) {
     await p.click("button[type=submit]"); await p.waitForSelector(".kpis .kpi"); await p.waitForTimeout(600);
     const wide = [];
     const vw = devices[name].viewport.width;
-    const check = async (pg) => { const w = await p.evaluate(() => Math.max(window.innerWidth, document.documentElement.scrollWidth)); if (w > vw + 1) wide.push(pg + "(" + w + "px)"); };
+    const check = async (pg) => { const w = await p.evaluate(() => Math.max(window.innerWidth, document.documentElement.scrollWidth)); if (w > vw + 1) wide.push(pg + "(" + w + "px)");
+      const big = await p.evaluate(() => [...document.querySelectorAll("svg.ico")].filter((x) => x.getBoundingClientRect().width > 40).length); if (big) errs.push(pg + ": " + big + " icon(s) drawn oversized"); };
     await p.screenshot({ path: `${OUT}/${tag}-1dashboard.png` }); await check("dashboard");
     await p.goto(B + "/#/ask"); await p.waitForSelector(".composer input"); await p.waitForTimeout(300);
     await p.screenshot({ path: `${OUT}/${tag}-2ask.png` }); await check("ask-empty");
@@ -36,8 +37,9 @@ for (const name of only) {
       await p.waitForFunction((k) => document.querySelectorAll(".msg.bot:not(.thinking)").length > k, n, { timeout: 60000 });
     }
     await p.waitForTimeout(900); await p.screenshot({ path: `${OUT}/${tag}-3answers.png` }); await check("ask-answers");
-    for (const [r, n] of [["entries", "4entries"], ["reports", "5reports"], ["cfo", "6cfo"], ["settings", "7settings"]]) {
+    for (const [r, n] of [["entries", "4entries"], ["reports", "5reports"], ["cfo", "6cfo"], ["settings", "7settings"], ["bankrec", "7bankrec"], ["quotes", "7quotes"], ["packs", "7packs"], ["reminders", "7reminders"], ["audit", "7audit"]]) {
       await p.goto(B + "/#/" + r); await p.waitForTimeout(1300); await p.screenshot({ path: `${OUT}/${tag}-${n}.png` }); await check(r); }
+    await p.goto(B + "/#/reports"); await p.waitForTimeout(800); await p.locator(".tabs button").last().scrollIntoViewIfNeeded(); await p.evaluate(() => [...document.querySelectorAll(".tabs button")].find((b) => /Ledger statement|லெட்ஜர்|கணக்கு அறிக்கை/.test(b.textContent))?.click()); await p.waitForTimeout(800); await p.evaluate(() => scrollTo(0, 0)); await check("reports-ledger"); await p.evaluate(() => document.querySelector(".tabs button")?.click()); await p.waitForTimeout(500);
     if (name === "phone" && !dark) { await p.click(".tabbar button"); await p.waitForTimeout(400); await p.screenshot({ path: `${OUT}/${tag}-8more.png` });
       await p.keyboard.press("Escape"); await p.waitForTimeout(200); if (await p.locator(".sheet").count()) errs.push("Esc did not close the sheet"); }
     if (name === "laptop") { await p.goto(B + "/#/dashboard"); await p.waitForSelector(".kpis .kpi"); await p.keyboard.press("/"); await p.waitForTimeout(600);

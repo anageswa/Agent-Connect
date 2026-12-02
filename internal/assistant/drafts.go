@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -51,8 +52,16 @@ func (a *Assistant) PreviewDraft(ctx context.Context, r Request, text string) (D
 	unsure := false
 	if !ok && a.Claude != nil {
 		cost := &Cost{}
-		if av, confident, err := a.extractDraft(ctx, r, text, ledgers, cost); err == nil {
+		av, confident, err := a.extractDraft(ctx, r, text, ledgers, cost)
+		var unknown *unknownPartyError
+		switch {
+		case err == nil:
 			v, ok, pv.Method, unsure = av, true, "ai", !confident
+		case errors.As(err, &unknown):
+			pv.Cost = cost
+			a.record(ctx, r, "extract", cost)
+			pv.Errors = append(pv.Errors, unknownPartyMessage(unknown.Name, ledgers))
+			return pv, nil
 		}
 		pv.Cost = cost
 		a.record(ctx, r, "extract", cost)
@@ -67,6 +76,28 @@ func (a *Assistant) PreviewDraft(ctx context.Context, r Request, text string) (D
 		pv.Warnings = append([]string{"The AI wasn't sure about this one. Please check the type, party, bank and amount before submitting."}, pv.Warnings...)
 	}
 	return pv, nil
+}
+
+// unknownPartyMessage: the note names a party that isn't a Tally ledger. Never
+// guess another one; say so, and offer the nearest names.
+func unknownPartyMessage(name string, ledgers []books.Ledger) string {
+	if name == "" {
+		return "Couldn't find the party in your Tally ledgers. Use the name as it appears in Tally, e.g. \"Paid ₹12,500 to Om Logistics from HDFC\"."
+	}
+	var near []string
+	for _, l := range ledgers {
+		if l.Group == "Bank Accounts" || l.Group == "Cash-in-Hand" {
+			continue
+		}
+		if _, ok := books.MatchLedger([]books.Ledger{l}, name); ok && len(near) < 3 {
+			near = append(near, l.Name)
+		}
+	}
+	msg := "\"" + name + "\" isn't a ledger in Tally, so nothing was drafted."
+	if len(near) > 0 {
+		msg += " Did you mean " + strings.Join(near, " or ") + "?"
+	}
+	return msg + " If it's a new party, create the ledger in Tally first."
 }
 
 // draftProblem says which part of the note couldn't be read.
@@ -85,7 +116,7 @@ func draftProblem(text string, ledgers []books.Ledger) string {
 	case pay == rcv:
 		return "Is this money paid out or received? Start with \"Paid …\" or \"Received …\", e.g. \"Paid ₹12,500 to Om Logistics from HDFC\"."
 	}
-	if _, ok := books.MatchLedger(others, text); !ok {
+	if _, ok := books.MatchLedgerAll(others, text); !ok {
 		return "Couldn't find the party in your Tally ledgers. Use the name as it appears in Tally, e.g. \"Paid ₹12,500 to Om Logistics from HDFC\"."
 	}
 	return "Couldn't read this entry. Try: \"Paid ₹12,500 to Om Logistics from HDFC\"."
@@ -145,7 +176,7 @@ func parseDraft(text string, ledgers []books.Ledger, today time.Time) (posting.V
 			others = append(others, l)
 		}
 	}
-	party, ok := books.MatchLedger(others, text)
+	party, ok := books.MatchLedgerAll(others, text)
 	if !ok {
 		return posting.Voucher{}, false
 	}
@@ -189,6 +220,13 @@ func defaultBank(ledgers []books.Ledger, cash bool) (books.Ledger, bool) {
 // enums of the company's real ledgers, so it cannot invent an account.
 // The voucher is returned even when the model isn't confident (confident=false),
 // so the person can check a best guess instead of retyping.
+// notInLedgers is the AI's way to say the note names a party Tally doesn't have.
+const notInLedgers = "(not in the ledger list)"
+
+type unknownPartyError struct{ Name string }
+
+func (e *unknownPartyError) Error() string { return "party not in ledgers: " + e.Name }
+
 func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, ledgers []books.Ledger, cost *Cost) (v posting.Voucher, confident bool, err error) {
 	var banks, others []string
 	for _, l := range ledgers {
@@ -206,12 +244,13 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 		"properties": map[string]any{
 			"type":         map[string]any{"type": "string", "enum": []string{"Payment", "Receipt"}},
 			"amount":       map[string]any{"type": "number"},
-			"counterparty": map[string]any{"type": "string", "enum": others},
+			"counterparty": map[string]any{"type": "string", "enum": append(others, notInLedgers)},
+			"named":        map[string]any{"type": "string", "description": "the counterparty's name exactly as written in the note"},
 			"bank":         map[string]any{"type": "string", "enum": banks},
 			"date":         map[string]any{"type": "string", "description": "YYYY-MM-DD"},
 			"confident":    map[string]any{"type": "boolean"},
 		},
-		"required":             []string{"type", "amount", "counterparty", "bank", "date", "confident"},
+		"required":             []string{"type", "amount", "counterparty", "named", "bank", "date", "confident"},
 		"additionalProperties": false,
 	}
 	msg, err := a.Claude.call(ctx, anthropic.BetaMessageNewParams{
@@ -219,7 +258,9 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 		MaxTokens: 400,
 		System: []anthropic.BetaTextBlockParam{{Text: "Extract one accounting entry (Indian business, Tally) from the user's note. " +
 			"Payment = money going out of the bank/cash ledger to the counterparty; Receipt = money coming in. " +
-			"Amounts may use k (thousand), lakh or crore. Set confident=false if the note is ambiguous."}},
+			"Amounts may use k (thousand), lakh or crore. Set confident=false if the note is ambiguous. " +
+			"The counterparty must be the ledger the note names, not one that merely shares a word with it (an item bought, a city). " +
+			"If the named party is not in the list, answer " + notInLedgers + "; never substitute a different party."}},
 		Thinking: anthropic.BetaThinkingConfigParamUnion{OfDisabled: &anthropic.BetaThinkingConfigDisabledParam{}},
 		OutputConfig: anthropic.BetaOutputConfigParam{Effort: anthropic.BetaOutputConfigEffortLow,
 			Format: anthropic.BetaJSONOutputFormatParam{Schema: schema}},
@@ -230,15 +271,18 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 		return posting.Voucher{}, false, err
 	}
 	var out struct {
-		Type, Counterparty, Bank, Date string
-		Amount                         float64
-		Confident                      bool
+		Type, Counterparty, Named, Bank, Date string
+		Amount                                float64
+		Confident                             bool
 	}
 	if err := json.Unmarshal([]byte(textOf(msg)), &out); err != nil {
 		return posting.Voucher{}, false, err
 	}
 	if out.Amount <= 0 {
 		return posting.Voucher{}, false, fmt.Errorf("no amount")
+	}
+	if out.Counterparty == notInLedgers {
+		return posting.Voucher{}, false, &unknownPartyError{Name: strings.TrimSpace(out.Named)}
 	}
 	amt := math.Round(out.Amount*100) / 100
 	v = posting.Voucher{Type: out.Type, Date: out.Date, Narration: strings.TrimSpace(text)}
@@ -253,6 +297,21 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 		}
 	}
 	return v, out.Confident, nil
+}
+
+// SetParty derives the voucher's party from its entries (the non-bank ledger,
+// if it's a customer or supplier). The browser's copy is never trusted for this.
+func SetParty(v *posting.Voucher, ledgers []books.Ledger) {
+	v.Party = ""
+	group := map[string]string{}
+	for _, l := range ledgers {
+		group[l.Name] = l.Group
+	}
+	for _, e := range v.Entries {
+		if g := group[e.Ledger]; g == "Sundry Debtors" || g == "Sundry Creditors" {
+			v.Party = e.Ledger
+		}
+	}
 }
 
 // ValidateDraft re-checks a voucher against the books. Called on preview and

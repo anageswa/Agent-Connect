@@ -121,6 +121,7 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/reports/{name}", "", s.handleReport)
 	api("GET /api/export/receivables.csv", "", s.handleReceivablesCSV)
 	api("POST /api/drafts/preview", "owner,accountant", s.handleDraftPreview)
+	api("POST /api/drafts/check", "owner,accountant", s.handleDraftCheck)
 	api("POST /api/drafts", "owner,accountant", s.handleDraftCreate)
 	api("GET /api/drafts", "", s.handleDraftList)
 	api("POST /api/drafts/{id}/payload", "owner", s.handleDraftPayload)

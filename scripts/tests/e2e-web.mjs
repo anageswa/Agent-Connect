@@ -46,6 +46,7 @@ for (const rep of ["pnl", "receivables", "payables", "daybook", "expenses", "mon
   r = await owner(`/api/reports/${rep}?company=${co}`); r.status === 200 ? ok(`${rep}: ${r.body.source.report} — ${r.body.source.detail.slice(0, 60)}`) : bad(rep + " " + r.status);
 }
 r = await owner(`/api/reports/ledger?company=${co}&ledger=` + encodeURIComponent("Sharma Traders")); r.status === 200 ? ok(`ledger statement: ${r.body.data.rows.length} rows, closing ${r.body.data.closing}`) : bad("ledger");
+r = await owner(`/api/ledgers?company=${co}`); r.status === 200 && r.body.length && r.body.every((l) => typeof l.name === "string" && typeof l.group === "string") && r.body.some((l) => l.group === "Bank Accounts") ? ok(`ledgers list: ${r.body.length}, as {name, group} (the pickers read these)`) : bad("ledgers shape " + JSON.stringify(r.body && r.body[0]));
 r = await owner(`/api/export/receivables.csv?company=${co}`); String(r.body).startsWith("Party,Outstanding") ? ok("receivables CSV export") : bad("csv");
 r = (await owner(`/api/reminders?company=${co}`)).body; r.parties[0].link_en.startsWith("https://wa.me/?text=") ? ok(`WhatsApp reminders for ${r.parties.length} customers`) : bad("reminders");
 

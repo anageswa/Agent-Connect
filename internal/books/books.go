@@ -100,7 +100,8 @@ func BooksFrom(ctx context.Context, tx pgx.Tx, company string) (time.Time, error
 }
 
 type Ledger struct {
-	Name, Group string
+	Name  string `json:"name"`
+	Group string `json:"group"`
 }
 
 func Ledgers(ctx context.Context, tx pgx.Tx, company string) ([]Ledger, error) {
@@ -395,6 +396,19 @@ func round(v float64) float64 { return math.Round(v*100) / 100 }
 
 // MatchLedger finds the ledger a free-text mention most likely refers to.
 func MatchLedger(ledgers []Ledger, text string, groups ...string) (Ledger, bool) {
+	return matchLedger(ledgers, text, false, groups)
+}
+
+// MatchLedgerAll is MatchLedger for entries that will be posted: a ledger
+// counts only if every distinctive word of its name is in the text (a
+// one-letter typo allowed). One shared word is not enough: "for Steel" must
+// not pick "Bharat Steel Supplies", and "Khan Enterprises" must not pick
+// "Khan Hardware".
+func MatchLedgerAll(ledgers []Ledger, text string, groups ...string) (Ledger, bool) {
+	return matchLedger(ledgers, text, true, groups)
+}
+
+func matchLedger(ledgers []Ledger, text string, all bool, groups []string) (Ledger, bool) {
 	t := " " + normalize(text) + " "
 	best, bestScore := Ledger{}, 0
 	for _, l := range ledgers {
@@ -406,14 +420,24 @@ func MatchLedger(ledgers []Ledger, text string, groups ...string) (Ledger, bool)
 		if strings.Contains(t, " "+n+" ") {
 			score = 100 + len(n)
 		} else {
+			missed := false
 			for _, w := range strings.Fields(n) {
 				switch {
-				case len(w) < 4 || stop[w]:
+				case stop[w] || shortGeneric[w] || len(w) < 2:
+				case len(w) < 4: // "Om" in "Om Logistics": not scored, but a strict match needs it
+					if all && !strings.Contains(t, " "+w+" ") {
+						missed = true
+					}
 				case strings.Contains(t, " "+w+" "):
 					score += len(w)
 				case typoIn(t, w):
 					score += len(w) - 1 // "Kham" for "Khan": counts, a little less than an exact word
+				default:
+					missed = true
 				}
+			}
+			if all && missed {
+				score = 0
 			}
 		}
 		if score > bestScore {
@@ -451,6 +475,9 @@ func oneEdit(a, b string) bool {
 	}
 	return a[i:] == b[i+1:]
 }
+
+// shortGeneric are short words a name can carry that people leave out.
+var shortGeneric = map[string]bool{"co": true, "and": true, "the": true, "of": true, "ltd": true, "pvt": true, "llp": true, "inc": true, "ac": true, "a": true, "c": true, "m": true, "s": true, "ms": true}
 
 var stop = map[string]bool{"traders": true, "sons": true, "charges": true, "account": true, "current": true,
 	"bank": true, "sales": true, "purchases": true, "domestic": true, "material": true, "supplies": true, "parts": true}

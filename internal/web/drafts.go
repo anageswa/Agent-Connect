@@ -33,7 +33,7 @@ func (e validationError) Error() string { return string(e) }
 // createDraft validates a voucher against the company's ledgers and stores it
 // as a pending draft. Shared by the web app and WhatsApp so both apply exactly
 // the same checks, storage and audit trail.
-func (s *Server) createDraft(ctx context.Context, sess Session, co, text, method string, v posting.Voucher, channel string) (string, error) {
+func (s *Server) createDraft(ctx context.Context, sess Session, co, text, method string, v posting.Voucher, channel string, edited ...bool) (string, error) {
 	if method != "ai" {
 		method = "rules"
 	}
@@ -52,6 +52,7 @@ func (s *Server) createDraft(ctx context.Context, sess Session, co, text, method
 	}); err != nil {
 		return "", err
 	}
+	assistant.SetParty(&v, ledgers)
 	if _, errs := s.assistantFor(sess.TenantID).ValidateDraft(ctx, req, v, ledgers); len(errs) > 0 {
 		return "", validationError(strings.Join(errs, "; "))
 	}
@@ -64,7 +65,7 @@ func (s *Server) createDraft(ctx context.Context, sess Session, co, text, method
 			return err
 		}
 		return s.audit(ctx, tx, sess.Name, "draft_created", map[string]any{"draft": id, "type": v.Type,
-			"amount": v.Total(), "method": method, "channel": channel})
+			"amount": v.Total(), "method": method, "channel": channel, "edited": len(edited) > 0 && edited[0]})
 	})
 	return id, err
 }
@@ -93,12 +94,42 @@ func (s *Server) handleDraftPreview(w http.ResponseWriter, r *http.Request, sess
 	jsonOut(w, pv)
 }
 
+// handleDraftCheck validates a voucher edited in the preview (nothing saved).
+func (s *Server) handleDraftCheck(w http.ResponseWriter, r *http.Request, sess Session) {
+	var in struct {
+		Company string          `json:"company"`
+		Voucher posting.Voucher `json:"voucher"`
+	}
+	if err := decode(r, &in); err != nil {
+		jsonErr(w, 400, "bad request")
+		return
+	}
+	req, err := s.draftRequest(r, sess, in.Company)
+	if err != nil {
+		jsonErr(w, 404, "unknown company")
+		return
+	}
+	var ledgers []books.Ledger
+	if err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+		var err error
+		ledgers, err = books.Ledgers(r.Context(), tx, in.Company)
+		return err
+	}); err != nil {
+		s.fail(w, err)
+		return
+	}
+	assistant.SetParty(&in.Voucher, ledgers)
+	warn, errs := s.assistantFor(sess.TenantID).ValidateDraft(r.Context(), req, in.Voucher, ledgers)
+	jsonOut(w, map[string]any{"voucher": in.Voucher, "warnings": warn, "errors": errs})
+}
+
 func (s *Server) handleDraftCreate(w http.ResponseWriter, r *http.Request, sess Session) {
 	var in struct {
 		Company string          `json:"company"`
 		Text    string          `json:"text"`
 		Method  string          `json:"method"`
 		Voucher posting.Voucher `json:"voucher"`
+		Edited  bool            `json:"edited"` // changed by hand in the preview
 	}
 	if err := decode(r, &in); err != nil || len(in.Text) > 500 {
 		jsonErr(w, 400, "bad request")
@@ -107,7 +138,7 @@ func (s *Server) handleDraftCreate(w http.ResponseWriter, r *http.Request, sess 
 	if in.Method != "ai" {
 		in.Method = "rules"
 	}
-	id, err := s.createDraft(r.Context(), sess, in.Company, in.Text, in.Method, in.Voucher, "web")
+	id, err := s.createDraft(r.Context(), sess, in.Company, in.Text, in.Method, in.Voucher, "web", in.Edited)
 	var ve validationError
 	switch {
 	case errors.Is(err, errNotFound):

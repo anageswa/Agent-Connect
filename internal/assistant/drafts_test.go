@@ -52,3 +52,37 @@ func TestDraftProblemSaysWhatIsMissing(t *testing.T) {
 		}
 	}
 }
+
+// A note that names a party Tally doesn't have must not be posted to another
+// ledger that merely shares a word with it (the item bought, a surname).
+func TestParseDraftNeverSubstitutesParty(t *testing.T) {
+	today := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	ledgers := append([]books.Ledger{{Name: "Bharat Steel Supplies", Group: "Sundry Creditors"}, {Name: "Gupta Electricals", Group: "Sundry Debtors"}}, testLedgers...)
+	for _, text := range []string{
+		"Paid Khan Enterprises 12000 for Steel from HDFC", // "Steel" is what was bought; Khan Enterprises isn't a ledger
+		"Paid 5000 to Bharat Logistics from HDFC",         // shares "Bharat" only
+		"Received 20000 from Gupta Traders in HDFC",       // shares "Gupta" only
+	} {
+		if v, ok := parseDraft(text, ledgers, today); ok {
+			t.Errorf("%q: rules guessed %v; must fall through (AI / clear error)", text, v.Entries)
+		}
+	}
+	// Full names (and one-letter typos) still read instantly.
+	for text, want := range map[string]string{
+		"Paid 12000 to Bharat Steel Supplies for steel from HDFC": "Bharat Steel Supplies",
+		"Received 20000 from Gupta Electrcals in HDFC":            "Gupta Electricals",
+		"Paid 5000 to Sharma from HDFC":                           "Sharma Traders", // "Traders" is a generic word
+	} {
+		v, ok := parseDraft(text, ledgers, today)
+		if !ok || v.Party != want {
+			t.Errorf("%q: got %v %v, want %s", text, ok, v.Party, want)
+		}
+	}
+}
+
+func TestUnknownPartyMessage(t *testing.T) {
+	m := unknownPartyMessage("Khan Enterprises", testLedgers)
+	if !strings.Contains(m, `"Khan Enterprises" isn't a ledger`) || !strings.Contains(m, "Did you mean Khan Hardware") || !strings.Contains(m, "create the ledger in Tally") {
+		t.Errorf("message: %s", m)
+	}
+}

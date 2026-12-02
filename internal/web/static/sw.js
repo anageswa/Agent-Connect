@@ -1,7 +1,7 @@
 // App-shell service worker. Financial data (/api, /s, /mcp) is never cached.
 // It also shows push notifications (alerts, entry updates); their content is
 // end-to-end encrypted to this browser and never stored here.
-const SHELL = "al-shell-v7";
+const SHELL = "al-shell-v8";
 const FILES = ["/", "/i18n.js", "/app.js", "/app.css", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/badge-96.png", "/fonts/inter-latin.woff2", "/fonts/noto-sans-tamil-tamil.woff2"];
 self.addEventListener("install", (e) => e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener("activate", (e) => e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== SHELL).map((k) => caches.delete(k)))).then(() => self.clients.claim())));

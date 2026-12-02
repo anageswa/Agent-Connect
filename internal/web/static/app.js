@@ -736,25 +736,110 @@ async function entriesView() {
   const list = el("div", {});
   const canDraft = S.me.role !== "viewer";
 
+  if (!S.ledgers) S.ledgers = await api("/api/ledgers?" + q({ company: S.company }));
+  const isBank = (l) => l.group === "Bank Accounts" || l.group === "Cash-in-Hand";
+  const parties = S.ledgers.filter((l) => !isBank(l)), banks = S.ledgers.filter(isBank);
+
+  // While typing, show the Tally ledgers that match the name being typed, so the
+  // exact ledger goes in (no guessing later from a word like "Steel").
+  const sugg = el("div", { class: "ledger-sugg", "aria-live": "polite" });
+  const NOISE = new Set(["paid", "pay", "payment", "to", "from", "for", "received", "receive", "receipt", "got", "by", "in", "via", "the", "and", "account", "bank", "debited", "credited", "rs", "inr", "cash", "lakh", "k", "on", "at", "of", "today", "yesterday"]);
+  const norm = (x) => x.toLowerCase().replace(/[^a-z0-9ऀ-ॿ஀-௿]+/g, " ").trim();
+  function suggest() {
+    const caret = text.selectionEnd ?? text.value.length;
+    const upto = text.value.slice(0, caret);
+    const toks = [...upto.matchAll(/\S+/g)];
+    let found = null;
+    for (let k = Math.min(3, toks.length); k >= 1 && !found; k--) {
+      const tail = toks.slice(-k), phrase = norm(tail.map((m) => m[0]).join(" "));
+      if (phrase.length < 2 || /^[\d\s.,₹]+$/.test(phrase) || NOISE.has(norm(tail[0][0]))) continue;
+      const before = toks.length > k ? norm(toks[toks.length - k - 1][0]) : "";
+      if (before === "for") continue; // "for steel" is what was bought, not who was paid
+      if (parties.some((l) => norm(l.name) === phrase)) { sugg.replaceChildren(); return; } // already an exact ledger name
+      // From the start of the name; mid-name only for two or more words ("Steel Supplies"), so a
+      // lone common word like "steel" doesn't offer every ledger that contains it.
+      const hits = parties.filter((l) => norm(l.name).startsWith(phrase) || (k > 1 && (" " + norm(l.name)).includes(" " + phrase))).slice(0, 6);
+      if (hits.length) found = { at: tail[0].index, hits };
+    }
+    if (!found) { sugg.replaceChildren(); return; }
+    sugg.replaceChildren(el("span", { class: "small muted" }, "Tally ledgers:"), ...found.hits.map((l) => el("button", { type: "button", class: "chip", onclick: () => {
+      const after = text.value.slice(caret);
+      const keep = after.slice(after.search(/\s|$/)); // drop the rest of a half-typed word
+      text.value = text.value.slice(0, found.at) + l.name + (keep.startsWith(" ") ? "" : " ") + keep;
+      const pos = found.at + l.name.length + 1; text.focus(); text.setSelectionRange(pos, pos); sugg.replaceChildren();
+    } }, l.name, el("span", { class: "muted" }, " · " + l.group))));
+    translateTree(sugg);
+  }
+  text.addEventListener("input", suggest); text.addEventListener("click", suggest);
+
+  // The preview is editable: type, date, amount, party and bank. Every change is
+  // re-checked against the books, and the server checks again on submit.
+  function editor(pv) {
+    const v = JSON.parse(JSON.stringify(pv.voucher));
+    const bankLine = v.entries.find((e) => banks.some((b) => b.name === e.ledger)) || v.entries[1];
+    const partyLine = v.entries.find((e) => e !== bankLine) || v.entries[0];
+    const st = { type: v.type, date: v.date, amount: Math.abs(partyLine.amount), party: partyLine.ledger, bank: bankLine.ledger };
+    let edited = false, seq = 0, checkErrs = pv.errors;
+    const opt = (l, cur) => el("option", { value: l.name, selected: l.name === cur }, l.name);
+    const groups = [...new Set(parties.map((l) => l.group))];
+    const typeSel = el("select", { "aria-label": "Type" }, ["Payment", "Receipt"].map((t) => el("option", { value: t, selected: t === st.type }, tr(t))));
+    const date = el("input", { type: "date", value: st.date, max: S.me.today, "aria-label": "Date" });
+    const amount = el("input", { type: "text", inputmode: "decimal", value: String(st.amount), "aria-label": "Amount" });
+    const partySel = el("select", { "aria-label": "Party" }, groups.map((g) => el("optgroup", { label: g }, parties.filter((l) => l.group === g).map((l) => opt(l, st.party)))));
+    const bankSel = el("select", { "aria-label": "Bank / cash" }, banks.map((l) => opt(l, st.bank)));
+    const notes = el("div", {}), tbl = el("div", {}), tag = el("span", { class: "small muted" });
+    const submit = el("button", { class: "btn primary" }, "Submit for approval");
+    const field = (label, c) => el("label", { class: "vfield" }, el("span", { class: "small muted" }, label), c);
+    const unsure = (pv.warnings || []).filter((w) => /AI wasn't sure/.test(w)); // stays until submitted
+    const build = () => {
+      const amt = Math.round(Number(String(amount.value).replace(/[^0-9.]/g, "")) * 100) / 100;
+      v.type = typeSel.value; v.date = date.value;
+      v.entries = v.type === "Payment" ? [{ ledger: partySel.value, amount: -amt }, { ledger: bankSel.value, amount: amt }]
+        : [{ ledger: bankSel.value, amount: -amt }, { ledger: partySel.value, amount: amt }];
+    };
+    const showNotes = (errs, warns) => {
+      checkErrs = errs;
+      notes.replaceChildren(...errs.map((e) => el("div", { class: "note bad" }, e)), ...warns.map((w) => el("div", { class: "note warn" }, "⚠ " + w)));
+      submit.disabled = errs.length > 0; tbl.replaceChildren(voucherTable(v));
+      translateTree(notes); translateTree(tbl);
+    };
+    async function changed() {
+      edited = true; tag.textContent = tr("Edited — re-checked against your books"); build();
+      const my = ++seq; submit.disabled = true;
+      try {
+        const r = await api("/api/drafts/check", { method: "POST", body: { company: S.company, voucher: v } });
+        if (my !== seq) return;
+        Object.assign(v, r.voucher);
+        showNotes(r.errors, unsure.concat(r.warnings));
+      } catch (e) { if (my === seq) showNotes([e.message], []); }
+    }
+    [typeSel, date, partySel, bankSel].forEach((c) => c.addEventListener("change", changed));
+    amount.addEventListener("input", () => { clearTimeout(amount.t); amount.t = setTimeout(changed, 350); });
+    submit.addEventListener("click", async () => {
+      submit.disabled = true;
+      try {
+        await api("/api/drafts", { method: "POST", body: { company: S.company, text: text.value, method: pv.method, voucher: v, edited } });
+        preview.replaceChildren(el("div", { class: "note good" }, "Sent for approval. Nothing reaches Tally until an owner signs it.")); translateTree(preview); loadList();
+      } catch (x) { notes.append(el("div", { class: "note bad" }, x.message)); submit.disabled = checkErrs.length > 0; }
+    });
+    showNotes(pv.errors, pv.warnings);
+    return el("div", { class: "card" },
+      el("div", { class: "row" }, el("b", {}, "Check and correct before submitting"),
+        el("span", { class: "muted small" }, pv.method === "ai" ? "· read by AI" : "· read by rules"),
+        pv.cost ? el("span", { class: "muted small" }, `· $${pv.cost.usd.toFixed(5)}`) : null, tag),
+      el("div", { class: "vedit" }, field("Type", typeSel), field("Date", date), field("Amount (₹)", amount), field("Party", partySel), field("Bank / cash", bankSel)),
+      notes, tbl, el("div", { class: "row" }, submit));
+  }
+
   async function doPreview() {
+    sugg.replaceChildren();
     preview.replaceChildren(el("p", { class: "muted" }, "Reading…"));
     try {
       const pv = await api("/api/drafts/preview", { method: "POST", body: { company: S.company, text: text.value } });
-      const v = pv.voucher, kids = [];
-      pv.errors.forEach((e) => kids.push(el("div", { class: "note bad" }, e)));
-      pv.warnings.forEach((w) => kids.push(el("div", { class: "note warn" }, "⚠ " + w)));
-      if (v && v.entries) {
-        kids.unshift(el("div", { class: "row" }, el("b", {}, v.type), el("span", { class: "muted" }, v.date), v.party ? el("span", {}, "· " + v.party) : null,
-          el("span", { class: "muted small" }, pv.method === "ai" ? "· read by AI" : "· read by rules"),
-          pv.cost ? el("span", { class: "muted small" }, `· $${pv.cost.usd.toFixed(5)}`) : null));
-        kids.push(voucherTable(v));
-        kids.push(el("div", { class: "row" }, el("button", { class: "btn primary", disabled: pv.errors.length > 0, onclick: async (e) => {
-          e.target.disabled = true;
-          try { await api("/api/drafts", { method: "POST", body: { company: S.company, text: text.value, method: pv.method, voucher: v } }); preview.replaceChildren(el("div", { class: "note good" }, "Sent for approval. Nothing reaches Tally until an owner signs it.")); text.value = ""; loadList(); }
-          catch (x) { preview.append(el("div", { class: "note bad" }, x.message)); e.target.disabled = false; }
-        } }, "Submit for approval")));
-      }
-      preview.replaceChildren(v && v.entries ? el("div", { class: "card" }, kids) : el("div", {}, kids)); // a plain message needs no box around it
+      const v = pv.voucher;
+      if (v && v.entries && v.entries.length === 2) { preview.replaceChildren(editor(pv)); translateTree(preview); return; }
+      // no voucher: a plain message needs no box around it
+      preview.replaceChildren(el("div", {}, ...pv.errors.map((e) => el("div", { class: "note bad" }, e)), ...pv.warnings.map((w) => el("div", { class: "note warn" }, "⚠ " + w))));
     } catch (e) { preview.replaceChildren(el("div", { class: "note bad" }, e.message)); }
   }
 
@@ -826,7 +911,7 @@ async function entriesView() {
   await loadList();
   wrap.append(canDraft ? el("div", { class: "card" }, el("h2", {}, "Upload supplier bills"), el("div", { class: "row" }, filePicker(billInput, "Choose bill photos or PDFs"),
       el("button", { class: "btn primary", onclick: readBills }, "Read bills"), el("span", { class: "small muted" }, "Photos or PDFs, up to 5 × 10 MB. AI reads them; GST maths is double-checked; files aren't stored.")), billOut) : null,
-    canDraft ? el("div", { class: "card" }, el("h2", {}, "Draft an entry"), text,
+    canDraft ? el("div", { class: "card" }, el("h2", {}, "Draft an entry"), text, sugg,
     el("div", { class: "row" }, el("button", { class: "btn primary", onclick: doPreview }, "Preview"),
       el("span", { class: "small muted" }, "Payments and receipts. You review it, an owner approves it, then it posts to Tally.")), preview) : null,
     el("h2", {}, "Entries"), list);
@@ -1002,7 +1087,7 @@ async function quotesView() {
   addLine(); await loadList();
   const notes = el("input", { type: "text", placeholder: "Notes / terms (optional)", maxlength: 300, size: 40 });
   return el("div", {}, el("div", { class: "card" }, el("h2", {}, "New quotation"), el("div", { class: "row" }, party, gst, notes),
-    el("table", { class: "tbl" }, el("thead", {}, el("tr", {}, ["Item", "Qty", "Rate", "Disc %"].map((h) => el("th", {}, h)))), body),
+    el("div", { class: "scroll" }, el("table", { class: "tbl" }, el("thead", {}, el("tr", {}, ["Item", "Qty", "Rate", "Disc %"].map((h) => el("th", {}, h)))), body)),
     el("div", { class: "row" }, el("button", { class: "btn sm", onclick: addLine }, "+ Line"), totals, el("span", { class: "grow" }),
       el("button", { class: "btn primary", onclick: async () => { try {
         await api("/api/quotes", { method: "POST", body: { company: S.company, doc: { party: party.value, gst_pct: Number(gst.value), notes: notes.value, validity_days: 15,
