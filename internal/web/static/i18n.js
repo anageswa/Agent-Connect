@@ -33,6 +33,7 @@ const DICT = {
   "This device can't approve yet. On your primary device, open Settings → Approval devices and tap “Add this device”. You'll also get a WhatsApp alert.": ["यह डिवाइस अभी मंज़ूरी नहीं दे सकती। अपनी मुख्य डिवाइस पर सेटिंग्स → मंज़ूरी डिवाइस खोलें और “यह डिवाइस जोड़ें” दबाएँ। आपको WhatsApp पर भी सूचना मिलेगी।", "இந்தச் சாதனம் இன்னும் ஒப்புதல் அளிக்க முடியாது. உங்கள் முதன்மைச் சாதனத்தில் அமைப்புகள் → ஒப்புதல் சாதனங்கள் திறந்து “இந்தச் சாதனத்தைச் சேர்” தட்டவும். WhatsApp-இலும் அறிவிப்பு வரும்."],
   "Open this page in Chrome or Safari to approve: tap the menu and choose “Open in browser”. Approval keys aren't kept in WhatsApp's built-in browser.": ["मंज़ूर करने के लिए यह पेज Chrome या Safari में खोलें: मेनू दबाएँ और “ब्राउज़र में खोलें” चुनें। WhatsApp के अंदर वाले ब्राउज़र में मंज़ूरी की कुंजी नहीं रखी जाती।", "ஒப்புதல் அளிக்க இந்தப் பக்கத்தை Chrome அல்லது Safari-இல் திறக்கவும்: மெனுவைத் தட்டி “உலாவியில் திற” தேர்ந்தெடுக்கவும். WhatsApp-இன் உள் உலாவியில் ஒப்புதல் சாவிகள் வைக்கப்படுவதில்லை."],
   "Use the whole app on WhatsApp: questions, reports, entries, bills, bank statements, quotes and reminders. Approving an entry opens this app on your phone, where it is signed on your device.": ["पूरा ऐप WhatsApp पर: सवाल, रिपोर्ट, एंट्री, बिल, बैंक स्टेटमेंट, कोटेशन और रिमाइंडर। एंट्री मंज़ूर करने पर आपके फ़ोन पर यह ऐप खुलता है, जहाँ आपकी डिवाइस पर साइन होता है।", "முழு செயலியும் WhatsApp-இல்: கேள்விகள், அறிக்கைகள், பதிவுகள், பில்கள், வங்கி அறிக்கைகள், விலைப்புள்ளிகள், நினைவூட்டல்கள். பதிவுக்கு ஒப்புதல் அளிக்கும்போது உங்கள் தொலைபேசியில் இந்தச் செயலி திறந்து, உங்கள் சாதனத்திலேயே கையொப்பமிடப்படும்."],
+  "More": ["और", "மேலும்"], "Install app": ["ऐप इंस्टॉल करें", "செயலியை நிறுவு"], "Choose bill photos or PDFs": ["बिल की फ़ोटो या PDF चुनें", "பில் புகைப்படம் அல்லது PDF தேர்வு"], "Choose statement CSV": ["स्टेटमेंट CSV चुनें", "அறிக்கை CSV தேர்வு"],
   // dashboard
   "Bank & cash": ["बैंक और कैश", "வங்கி & ரொக்கம்"], "Customers owe you": ["ग्राहकों से लेना है", "வாடிக்கையாளர்கள் தர வேண்டியது"], "You owe suppliers": ["सप्लायर्स को देना है", "சப்ளையர்களுக்குத் தர வேண்டியது"],
   "Sales (FY to date)": ["बिक्री (वित्त वर्ष अब तक)", "விற்பனை (நிதியாண்டு இதுவரை)"], "as of today": ["आज तक", "இன்று வரை"], "none over 90 days": ["90 दिन से पुराना कुछ नहीं", "90 நாளுக்கு மேல் எதுவும் இல்லை"],
@@ -177,15 +178,21 @@ function tr(s) {
   return s;
 }
 
+// Inside a chat answer only the answer itself is left alone; its labels,
+// buttons and table headers are app text and get translated.
+function skipTr(e) {
+  if (e.closest(".no-tr")) return true;
+  return !!e.closest(".msg") && !e.closest("th, button, summary, .meta, .tier");
+}
 const SKIP = new Set(["SCRIPT", "STYLE", "TEXTAREA", "CODE", "OPTION"]);
 function translateTree(root) {
   if (uiLang() === "en" || !root) return;
   const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
   for (let n = walk.currentNode; n; n = walk.nextNode()) {
     if (n.nodeType === 1) {
-      if (n.closest && n.closest(".msg, .no-tr")) continue; // chat answers are already in the user's language; data cells are opted out
+      if (n.closest && skipTr(n)) continue; // chat answers are already in the user's language; data cells are opted out
       for (const a of ["placeholder", "aria-label", "title"]) if (n.hasAttribute && n.hasAttribute(a)) n.setAttribute(a, tr(n.getAttribute(a)));
-    } else if (n.parentElement && !SKIP.has(n.parentElement.tagName) && !n.parentElement.closest(".msg, .no-tr")) {
+    } else if (n.parentElement && !SKIP.has(n.parentElement.tagName) && !skipTr(n.parentElement)) {
       const v = tr(n.nodeValue); if (v !== n.nodeValue) n.nodeValue = v;
     }
   }

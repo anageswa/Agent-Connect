@@ -59,6 +59,16 @@ function table(columns, rows, numeric) {
 
 // ---------- theme ----------
 function applyTheme() { const t = store.get("theme"); if (t) document.documentElement.setAttribute("data-theme", t); }
+// Status bar / browser chrome follows the app theme (native apps never flash a mismatched bar).
+function syncThemeColor() {
+  const t = document.documentElement.getAttribute("data-theme");
+  document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
+    if (!m.dataset.media) m.dataset.media = m.getAttribute("media") || "";
+    if (t) { m.removeAttribute("media"); m.setAttribute("content", t === "dark" ? "#0b1020" : "#f6f7f9"); }
+    else if (m.dataset.media) m.setAttribute("media", m.dataset.media);
+  });
+}
+
 // ---------- icons & logo (hand-drawn 24px strokes) ----------
 const ICONS = {
   dashboard: "M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z",
@@ -74,6 +84,8 @@ const ICONS = {
   usage: "M13 2L3 14h9l-1 8 10-12h-9z",
   settings: "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6",
   check: "M20 6L9 17l-5-5",
+  more: "M4 6h16M4 12h16M4 18h10",
+  upload: "M12 16V4M7 9l5-5 5 5M4 20h16",
 };
 function icon(name, cls = "ico") {
   return el("svg", { class: cls, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
@@ -91,7 +103,7 @@ const initials = (n) => (n || "?").replace(/\(.*?\)/g, "").trim().split(/\s+/).s
 function toggleTheme() {
   const cur = document.documentElement.getAttribute("data-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   const next = cur === "dark" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", next); store.set("theme", next);
+  document.documentElement.setAttribute("data-theme", next); store.set("theme", next); syncThemeColor();
 }
 
 // ---------- tooltip ----------
@@ -181,7 +193,7 @@ function chartCard(title, chartFn, tableFn, legend) {
 // ---------- login ----------
 function loginView() {
   const err = el("div", { class: "note bad", hidden: true });
-  const email = el("input", { type: "email", placeholder: "Email", autocomplete: "username", required: true });
+  const email = el("input", { type: "email", inputmode: "email", autocapitalize: "off", spellcheck: "false", placeholder: "Email", autocomplete: "username", required: true });
   const pw = el("input", { type: "password", placeholder: "Password", autocomplete: "current-password", required: true });
   async function submit(e) {
     e && e.preventDefault(); err.hidden = true;
@@ -226,12 +238,37 @@ const PAGES = [["dashboard", "Dashboard"], ["ask", "Ask"], ["cfo", "CFO desk"], 
 function shell(content) {
   const showUsage = S.me.settings.show_cost && S.me.role === "owner";
   const pending = S.dashboard ? S.dashboard.pending_drafts : 0;
-  const nav = el("nav", { class: "nav", "aria-label": "Main" }, PAGES.filter(([k]) => k !== "usage" || showUsage)
-    .filter(([k]) => !["reminders", "audit", "cfo", "bankrec", "quotes", "packs"].includes(k) || S.me.role !== "viewer")
+  const allowed = PAGES.filter(([k]) => k !== "usage" || showUsage)
+    .filter(([k]) => !["reminders", "audit", "cfo", "bankrec", "quotes", "packs"].includes(k) || S.me.role !== "viewer");
+  const nav = el("nav", { class: "nav", "aria-label": "Main" }, allowed
     .flatMap(([k, label]) => [k === "reports" || k === "audit" ? el("div", { class: "sep", role: "separator" }) : null,
       el("a", { href: "#/" + k, class: S.page === k ? "active" : null, "aria-current": S.page === k ? "page" : null },
         icon(k), el("span", { class: "lbl" }, label), k === "entries" && pending ? el("span", { class: "badge-count" }, pending) : null)]).filter(Boolean));
-  const sel = el("select", { "aria-label": "Company", onchange: (e) => { S.company = e.target.value; store.set("company", S.company); S.dashboard = null; S.ledgers = null; render(); } },
+  // Phones: a bottom tab bar with the four everyday pages, and "More" for the rest.
+  const TABS = ["dashboard", "ask", "entries", "reports"];
+  const signOut = async () => { await api("/api/logout", { method: "POST" }); S.me = null; render(); };
+  function openMore() {
+    const close = () => bg.remove();
+    const bg = el("div", { class: "sheet-bg", onclick: (e) => { if (e.target === bg) close(); } },
+      el("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": "More" },
+        el("div", { class: "sheet-grip", "aria-hidden": "true" }),
+        el("div", { class: "who" }, el("span", { class: "avatar", "aria-hidden": "true" }, initials(S.me.name)),
+          el("div", { class: "who-text" }, el("div", { class: "name" }, S.me.name), el("div", { class: "role" }, S.me.role))),
+        el("nav", { class: "sheet-nav" }, allowed.filter(([k]) => !TABS.includes(k)).map(([k, label]) =>
+          el("a", { href: "#/" + k, class: S.page === k ? "active" : null, onclick: close }, icon(k), el("span", {}, label)))),
+        S.install ? el("button", { class: "btn primary sheet-install", onclick: async () => { const pr = S.install; S.install = null; close(); pr.prompt(); } }, icon("upload"), "Install app") : null,
+        el("div", { class: "sheet-foot" }, langSelect(),
+          el("button", { class: "btn", onclick: () => { toggleTheme(); close(); } }, "Theme"),
+          el("button", { class: "btn", onclick: signOut }, "Sign out"))));
+    document.body.append(bg);
+    swipeToClose(bg.querySelector(".sheet"), close);
+  }
+  const tabbar = el("nav", { class: "tabbar", "aria-label": "Main" },
+    ...allowed.filter(([k]) => TABS.includes(k)).map(([k, label]) => el("a", { href: "#/" + k, class: S.page === k ? "active" : null, "aria-current": S.page === k ? "page" : null,
+      onclick: (e) => { if (S.page === k) { e.preventDefault(); scrollTo({ top: 0, behavior: "smooth" }); } } },
+      el("span", { class: "tab-ico" }, icon(k), k === "entries" && pending ? el("span", { class: "badge-count" }, pending) : null), el("span", { class: "lbl" }, label))),
+    el("button", { class: TABS.includes(S.page) ? null : "active", onclick: openMore, "aria-haspopup": "dialog" }, el("span", { class: "tab-ico" }, icon("more")), el("span", { class: "lbl" }, "More")));
+  const sel = el("select", { class: S.me.companies.length > 1 ? "co-sel" : "co-sel single", "aria-label": "Company", onchange: (e) => { S.company = e.target.value; store.set("company", S.company); S.dashboard = null; S.ledgers = null; render(); } },
     S.me.companies.map((c) => el("option", { value: c.guid, selected: c.guid === S.company }, c.name)));
   const co = S.me.companies.find((c) => c.guid === S.company);
   return el("div", { class: "shell" },
@@ -241,11 +278,12 @@ function shell(content) {
           el("div", { class: "who-text" }, el("div", { class: "name" }, S.me.name), el("div", { class: "role" }, S.me.role))),
         el("div", { class: "row" },
           el("button", { class: "btn sm", onclick: toggleTheme, "aria-label": "Toggle dark mode" }, "Theme"),
-          el("button", { class: "btn sm", onclick: async () => { await api("/api/logout", { method: "POST" }); S.me = null; render(); } }, "Sign out")))),
+          el("button", { class: "btn sm", onclick: signOut }, "Sign out")))),
     el("main", { class: "main" },
       el("div", { class: "topbar" }, el("h1", {}, PAGES.find(([k]) => k === S.page)[1]), langSelect(), sel,
         co ? el("span", { class: "sync" }, el("i", { class: "dot", "aria-hidden": "true" }), "Synced from Tally " + ago(S.dashboard ? S.dashboard.last_sync : co.last_sync)) : null),
-      content));
+      content),
+    tabbar);
 }
 
 // ---------- dashboard ----------
@@ -288,7 +326,7 @@ const SUGGEST = {
 const PLACEHOLDER = { en: "Ask about your books…", hi: "अपने खातों के बारे में पूछें… (हिन्दी या Hinglish)", ta: "உங்கள் கணக்குகள் பற்றிக் கேளுங்கள்… (தமிழ் அல்லது Tanglish)" };
 function lang() { const l = store.get("lang"); return SUGGEST[l] ? l : uiLang(); }
 function langSelect() {
-  return el("select", { class: "no-tr", "aria-label": "Language", onchange: (e) => { setUILang(e.target.value); location.reload(); } },
+  return el("select", { class: "no-tr lang-sel", "aria-label": "Language", onchange: (e) => { setUILang(e.target.value); location.reload(); } },
     UI_LANGS.map(([k, l]) => el("option", { value: k, selected: uiLang() === k }, l)));
 }
 const TIER = { rules: ["Instant · from your books", ""], cache: ["Instant · cached", ""], classifier: ["Smart match", ""], agent: ["AI analysis", "agent"], none: ["", ""] };
@@ -328,7 +366,7 @@ function askView() {
   const chipSlot = el("div", {});
   const hero = () => el("div", { class: "hero" }, logoMark("mark"), el("h2", {}, "Ask about your books"), el("p", {}, "Try one of these, or type your own question."), chips);
   const redraw = () => S.chat.length ? (chipSlot.replaceChildren(chips), log.replaceChildren(...S.chat.map((m) => m.role === "user" ? el("div", { class: "msg user" }, m.text) : m.pending ? el("div", { class: "msg bot thinking" }, "Looking at your books…") : m.error ? el("div", { class: "msg bot note bad" }, m.error) : answerView(m.answer)))) : log.replaceChildren(hero());
-  const input = el("input", { type: "text", placeholder: PLACEHOLDER[lang()], maxlength: 500, "aria-label": "Question" });
+  const input = el("input", { type: "text", enterkeyhint: "send", autocomplete: "off", placeholder: PLACEHOLDER[lang()], maxlength: 500, "aria-label": "Question" });
   const chips = el("div", { class: "suggest" });
   const drawChips = () => chips.replaceChildren(...SUGGEST[lang()].map((s) => el("button", { class: "chip", onclick: () => ask(s) }, s)));
   const langTabs = el("div", { class: "tabs", role: "tablist", "aria-label": "Language" }, LANGS.map(([k, label]) =>
@@ -343,7 +381,8 @@ function askView() {
     S.chat.push({ role: "user", text }); const slot = { role: "assistant", pending: true }; S.chat.push(slot); redraw(); input.value = "";
     try { slot.answer = await api("/api/ask", { method: "POST", body: { company: S.company, question: text, history: [] .concat(history.length > 4 ? history.slice(-4) : history) } }); }
     catch (e) { slot.error = e.message; }
-    slot.pending = false; redraw(); window.scrollTo(0, document.body.scrollHeight);
+    slot.pending = false; redraw();
+    const last = log.lastElementChild; if (last) last.scrollIntoView({ block: "start", behavior: "smooth" }); // read the new answer from its top
   }
   redraw();
   if (S.askText) { const t = S.askText; S.askText = ""; setTimeout(() => ask(t)); }
@@ -351,7 +390,7 @@ function askView() {
   return el("div", {}, notice, log, el("div", { class: "composer" },
     langTabs, chipSlot,
     el("form", { onsubmit: (e) => { e.preventDefault(); ask(input.value); } }, input, el("button", { class: "btn primary" }, "Ask")),
-    el("div", { class: "row small muted" }, el("button", { class: "btn sm", onclick: () => { S.chat = []; redraw(); } }, "New conversation"),
+    el("div", { class: "row small muted composer-foot" }, el("button", { class: "btn sm", onclick: () => { S.chat = []; redraw(); } }, "New conversation"),
       "Answers are computed from your synced Tally data; AI only explains them.")));
 }
 
@@ -377,7 +416,7 @@ async function reportsView() {
     const asOf = ["balance-sheet", "trial-balance", "stock", "receivables", "payables"].includes(st.tab);
     from.hidden = fromLbl.hidden = asOf; toLbl.textContent = asOf ? "As of" : "to";
     if (st.tab === "ledger" && !st.ledger) { out.replaceChildren(el("p", { class: "muted" }, "Pick a ledger to see its statement.")); return; }
-    out.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+    out.replaceChildren(skeletonRows());
     try {
       const r = await api(`/api/reports/${st.tab}?` + q({ company: S.company, from: st.from, to: st.to, ledger: st.ledger, type: typeSel.value }));
       out.replaceChildren(renderReport(st.tab, r.data), el("p", { class: "small muted" }, `Source: ${r.source.report} — ${r.source.detail}`));
@@ -535,6 +574,13 @@ async function ensureKey() {
   return k;
 }
 
+// A translatable file button (the browser's own "Choose Files" can't be translated).
+function filePicker(input, label) {
+  const name = el("span", { class: "filepick-name" });
+  input.addEventListener("change", () => { name.textContent = [...input.files].map((f) => f.name).join(", "); });
+  return el("label", { class: "filepick" }, input, el("span", { class: "btn" }, icon("upload"), el("span", {}, label)), name);
+}
+
 // ---------- entries ----------
 async function entriesView() {
   const wrap = el("div", {});
@@ -632,7 +678,7 @@ async function entriesView() {
     } catch (e) { billOut.replaceChildren(el("div", { class: "note bad" }, e.message)); }
   }
   await loadList();
-  wrap.append(canDraft ? el("div", { class: "card" }, el("h2", {}, "Upload supplier bills"), el("div", { class: "row" }, billInput,
+  wrap.append(canDraft ? el("div", { class: "card" }, el("h2", {}, "Upload supplier bills"), el("div", { class: "row" }, filePicker(billInput, "Choose bill photos or PDFs"),
       el("button", { class: "btn primary", onclick: readBills }, "Read bills"), el("span", { class: "small muted" }, "Photos or PDFs, up to 5 × 10 MB. AI reads them; GST maths is double-checked; files aren't stored.")), billOut) : null,
     canDraft ? el("div", { class: "card" }, el("h2", {}, "Draft an entry"), text,
     el("div", { class: "row" }, el("button", { class: "btn primary", onclick: doPreview }, "Preview"),
@@ -767,7 +813,7 @@ async function bankrecView() {
           r.matched.map((m) => [m.line.date, m.line.desc, inr(m.line.amount), m.book.date, m.book.type + " " + m.book.number]), [0, 0, 1, 0, 0])));
     } catch (e) { out.replaceChildren(el("div", { class: "note bad" }, e.message)); }
   }
-  return el("div", {}, el("div", { class: "card" }, el("h2", {}, "Reconcile a bank statement"), el("div", { class: "row" }, bankSel, file, el("button", { class: "btn primary", onclick: run }, "Reconcile")),
+  return el("div", {}, el("div", { class: "card" }, el("h2", {}, "Reconcile a bank statement"), el("div", { class: "row" }, bankSel, filePicker(file, "Choose statement CSV"), el("button", { class: "btn primary", onclick: run }, "Reconcile")),
     el("p", { class: "small muted" }, "Export your statement as CSV from net banking. It is read in this browser; only dates, descriptions and amounts are sent for matching. Missing entries become drafts that an owner approves.")), out);
 }
 
@@ -928,13 +974,57 @@ async function render() {
   S.page = (location.hash.replace("#/", "") || "dashboard");
   if (!VIEWS[S.page]) S.page = "dashboard";
   if (!S.me.companies.length) { app.replaceChildren(shell(el("div", { class: "card" }, "No company has synced yet. Start the connector on the Tally PC."))); return; }
-  app.replaceChildren(shell(el("p", { class: "muted" }, "Loading…")));
+  const changed = S.shown !== S.page;
+  if (changed) scrollTo(0, 0); // a new screen starts at the top
+  app.replaceChildren(shell(skeleton()));
   try {
     if (!S.dashboard && S.page !== "dashboard") S.dashboard = await api("/api/dashboard?" + q({ company: S.company }));
     const content = await VIEWS[S.page]();
+    if (changed) content.classList.add("page-enter");
     app.replaceChildren(shell(content));
+    S.shown = S.page; S.renderedAt = Date.now();
   } catch (e) { app.replaceChildren(shell(el("div", { class: "note bad" }, e.message))); }
 }
+
+// Placeholder shapes while a screen loads (instead of a bare "Loading…").
+function skeleton() {
+  const bar = (w, h = 12) => el("div", { class: "sk", style: null, "data-w": w, "data-h": h });
+  const card = (lines) => el("div", { class: "card sk-card" }, ...lines);
+  return el("div", { "aria-busy": "true", "aria-label": "Loading…", role: "status" },
+    el("div", { class: "grid kpis" }, ...[0, 1, 2, 3].map(() => card([bar("w40"), bar("w70", "h24"), bar("w55")]))),
+    card([bar("w35"), bar("w100", "h120")]), card([bar("w30"), bar("w90"), bar("w80"), bar("w85")]));
+}
+
+function skeletonRows() {
+  return el("div", { class: "sk-card", "aria-busy": "true", "aria-label": "Loading…", role: "status" },
+    ...["w40", "w90", "w85", "w80", "w90", "w70"].map((w) => el("div", { class: "sk", "data-w": w })));
+}
+
+// Bottom sheets close with a downward swipe, like native ones.
+function swipeToClose(sheet, close) {
+  if (!sheet) return;
+  let y0 = null, dy = 0;
+  sheet.addEventListener("touchstart", (e) => { if (sheet.scrollTop <= 0) { y0 = e.touches[0].clientY; dy = 0; sheet.style.transition = "none"; } }, { passive: true });
+  sheet.addEventListener("touchmove", (e) => { if (y0 === null) return; dy = Math.max(0, e.touches[0].clientY - y0); sheet.style.transform = `translateY(${dy}px)`; }, { passive: true });
+  sheet.addEventListener("touchend", () => {
+    if (y0 === null) return; y0 = null; sheet.style.transition = "transform .18s ease-out";
+    if (dy > 90) { sheet.style.transform = "translateY(100%)"; setTimeout(close, 160); } else sheet.style.transform = "";
+  });
+}
+
+// Native-app conveniences: install prompt, fresh data on return, keyboard shortcuts on laptops.
+addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); S.install = e; });
+addEventListener("appinstalled", () => { S.install = null; });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !S.me || !S.renderedAt || S.page === "ask") return;
+  if (Date.now() - S.renderedAt > 60000) { S.dashboard = null; render(); } // back after a while: show today's numbers
+});
+document.addEventListener("keydown", (e) => {
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName);
+  if (e.key === "Escape") { const top = [...document.querySelectorAll(".sheet-bg, .modal-bg")].pop(); if (top) top.click(); return; }
+  if (!S.me || typing || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "/") { e.preventDefault(); if (S.page !== "ask") location.hash = "#/ask"; setTimeout(() => { const i = $(".composer input"); if (i) i.focus(); }, 60); }
+});
 
 async function boot() {
   try { S.me = await api("/api/me"); } catch { S.me = null; }
@@ -945,7 +1035,7 @@ async function boot() {
   render();
 }
 
-applyTheme();
+applyTheme(); syncThemeColor();
 // Installable app (PWA): the service worker caches only the app shell, never API data.
 if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
 addEventListener("hashchange", render);
