@@ -32,6 +32,7 @@ import (
 	"agentlayer/internal/books"
 	"agentlayer/internal/i18n"
 	"agentlayer/internal/posting"
+	"agentlayer/internal/webpush"
 )
 
 //go:embed static
@@ -40,9 +41,10 @@ var static embed.FS
 type Config struct {
 	Secret            []byte
 	SecureCookies     bool
-	ShowCostOverride  bool   // operator/demo switch; customers see costs only if this or their tenant setting is on
-	DemoApproversFile string // DEMO ONLY: write pinned approver keys where the local connector reads them
-	DataKey           []byte // 32-byte key encrypting secrets at rest (TOTP)
+	ShowCostOverride  bool            // operator/demo switch; customers see costs only if this or their tenant setting is on
+	DemoApproversFile string          // DEMO ONLY: write pinned approver keys where the local connector reads them
+	DataKey           []byte          // 32-byte key encrypting secrets at rest (TOTP)
+	Push              *webpush.Sender // nil: push notifications off
 	Now               func() time.Time
 }
 
@@ -61,6 +63,7 @@ type Server struct {
 	dataKey       []byte
 	wa            *waConfig
 	waQueue       chan waMsg
+	push          *webpush.Sender
 }
 
 func init() { _ = mime.AddExtensionType(".webmanifest", "application/manifest+json") }
@@ -68,7 +71,7 @@ func init() { _ = mime.AddExtensionType(".webmanifest", "application/manifest+js
 func New(pool *pgxpool.Pool, claude *assistant.Claude, log *slog.Logger, cfg Config) *Server {
 	s := &Server{pool: pool, claude: claude, log: log, secret: cfg.Secret, secureCookies: cfg.SecureCookies,
 		showCost: cfg.ShowCostOverride, demoApprovers: cfg.DemoApproversFile, now: cfg.Now,
-		loginLimit: newLimiter(10, 5), askLimit: newLimiter(40, 20), dataKey: cfg.DataKey, wa: waFromEnv()}
+		loginLimit: newLimiter(10, 5), askLimit: newLimiter(40, 20), dataKey: cfg.DataKey, wa: waFromEnv(), push: cfg.Push}
 	if s.now == nil {
 		s.now = time.Now
 	}
@@ -136,6 +139,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerSecurity(mux, api)
 	s.registerWhatsApp(mux, api)
 	s.registerWatches(api)
+	s.registerPush(api)
 	mux.HandleFunc("POST /mcp", s.handleMCP) // own auth: API token, not the session cookie
 	mux.HandleFunc("GET /mcp", s.handleMCP)  // answers 405: no SSE stream
 	return securityHeaders(mux)

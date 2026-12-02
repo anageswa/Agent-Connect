@@ -59,7 +59,6 @@ func (s *Server) registerWhatsApp(mux *http.ServeMux, api func(string, string, f
 	for range 2 {
 		go s.waWorker()
 	}
-	go s.waEvents(context.Background())
 }
 
 func (s *Server) handleWAVerify(w http.ResponseWriter, r *http.Request) {

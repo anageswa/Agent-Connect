@@ -461,6 +461,7 @@ func (s *Server) handlePackFile(w http.ResponseWriter, r *http.Request, sess Ses
 // RunScheduler generates due packs every minute. Claiming is atomic in the
 // database, so it is safe to run in every web replica.
 func (s *Server) RunScheduler(ctx context.Context) {
+	go s.draftEventsLoop(ctx)
 	t := time.NewTicker(20 * time.Second) // packs are claimed once per period; alerts once per sync
 	defer t.Stop()
 	for {

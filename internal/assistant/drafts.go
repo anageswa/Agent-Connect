@@ -27,8 +27,8 @@ type DraftPreview struct {
 
 var (
 	reAmt     = regexp.MustCompile(`(?i)(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)\s*(k|thousand|l|lakh|lakhs|lac|cr|crore)?\b(?:/-)?`)
-	rePayWord = regexp.MustCompile(`(?i)\b(paid|pay|payment|diya|diye|bheja|bheje|spent|transferred to|kharcha|koduthen|kuduthen|koduthom|kuduthom|kattinen|kattinom|kattiyachu|anuppinen|anuppinom|anupiyachu|settled|selavu)\b`)
-	reRcvWord = regexp.MustCompile(`(?i)\b(received|receive|receipt|got|collected|mila|mile|aaya|aaye|vanginen|vaanginen|vanginom|vaanginom|vandhuchu|vanthuchu|vandhadhu|kidaichuchu|kedachuchu)\b`)
+	rePayWord = regexp.MustCompile(`(?i)\b(paid|pay|payment|debited|withdrawn|diya|diye|bheja|bheje|spent|transferred to|kharcha|koduthen|kuduthen|koduthom|kuduthom|kattinen|kattinom|kattiyachu|anuppinen|anuppinom|anupiyachu|settled|selavu)\b`)
+	reRcvWord = regexp.MustCompile(`(?i)\b(received|receive|receipt|credited|deposited|got|collected|mila|mile|aaya|aaye|vanginen|vaanginen|vanginom|vaanginom|vandhuchu|vanthuchu|vandhadhu|kidaichuchu|kedachuchu)\b`)
 	reYest    = regexp.MustCompile(`(?i)\b(yesterday|kal|nethu|naethu|neththu)\b`)
 	reOnDate  = regexp.MustCompile(`(?i)\bon\s+(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b`)
 )
@@ -48,21 +48,47 @@ func (a *Assistant) PreviewDraft(ctx context.Context, r Request, text string) (D
 	}
 	pv := DraftPreview{Method: "rules", Warnings: []string{}, Errors: []string{}}
 	v, ok := parseDraft(text, ledgers, r.Today)
+	unsure := false
 	if !ok && a.Claude != nil {
 		cost := &Cost{}
-		if av, err := a.extractDraft(ctx, r, text, ledgers, cost); err == nil {
-			v, ok, pv.Method = av, true, "ai"
+		if av, confident, err := a.extractDraft(ctx, r, text, ledgers, cost); err == nil {
+			v, ok, pv.Method, unsure = av, true, "ai", !confident
 		}
 		pv.Cost = cost
 		a.record(ctx, r, "extract", cost)
 	}
 	if !ok {
-		pv.Errors = append(pv.Errors, "Couldn't work out the amount, the party and whether it is a payment or a receipt. Try: \"Paid ₹12,500 to Om Logistics from HDFC\".")
+		pv.Errors = append(pv.Errors, draftProblem(text, ledgers))
 		return pv, nil
 	}
 	pv.Voucher = v
 	pv.Warnings, pv.Errors = a.ValidateDraft(ctx, r, v, ledgers)
+	if unsure {
+		pv.Warnings = append([]string{"The AI wasn't sure about this one. Please check the type, party, bank and amount before submitting."}, pv.Warnings...)
+	}
 	return pv, nil
+}
+
+// draftProblem says which part of the note couldn't be read.
+func draftProblem(text string, ledgers []books.Ledger) string {
+	pay := rePayWord.MatchString(text) || rePayTa.MatchString(text) || rePayHi.MatchString(text)
+	rcv := reRcvWord.MatchString(text) || reRcvTa.MatchString(text) || reRcvHi.MatchString(text)
+	var others []books.Ledger
+	for _, l := range ledgers {
+		if l.Group != "Bank Accounts" && l.Group != "Cash-in-Hand" {
+			others = append(others, l)
+		}
+	}
+	switch _, hasAmt := parseAmount(reOnDate.ReplaceAllString(text, "")); {
+	case !hasAmt:
+		return "Couldn't find the amount. Try: \"Paid ₹12,500 to Om Logistics from HDFC\"."
+	case pay == rcv:
+		return "Is this money paid out or received? Start with \"Paid …\" or \"Received …\", e.g. \"Paid ₹12,500 to Om Logistics from HDFC\"."
+	}
+	if _, ok := books.MatchLedger(others, text); !ok {
+		return "Couldn't find the party in your Tally ledgers. Use the name as it appears in Tally, e.g. \"Paid ₹12,500 to Om Logistics from HDFC\"."
+	}
+	return "Couldn't read this entry. Try: \"Paid ₹12,500 to Om Logistics from HDFC\"."
 }
 
 func parseAmount(text string) (float64, bool) {
@@ -161,7 +187,9 @@ func defaultBank(ledgers []books.Ledger, cash bool) (books.Ledger, bool) {
 
 // extractDraft asks Claude Haiku to fill a schema whose ledger fields are
 // enums of the company's real ledgers, so it cannot invent an account.
-func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, ledgers []books.Ledger, cost *Cost) (posting.Voucher, error) {
+// The voucher is returned even when the model isn't confident (confident=false),
+// so the person can check a best guess instead of retyping.
+func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, ledgers []books.Ledger, cost *Cost) (v posting.Voucher, confident bool, err error) {
 	var banks, others []string
 	for _, l := range ledgers {
 		if l.Group == "Bank Accounts" || l.Group == "Cash-in-Hand" {
@@ -171,7 +199,7 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 		}
 	}
 	if len(banks) == 0 || len(others) == 0 || len(others) > 1000 {
-		return posting.Voucher{}, fmt.Errorf("ledger list unsuitable for extraction")
+		return posting.Voucher{}, false, fmt.Errorf("ledger list unsuitable for extraction")
 	}
 	schema := map[string]any{
 		"type": "object",
@@ -199,7 +227,7 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 			"Today: " + r.Today.Format("2006-01-02") + "\nNote: " + text))},
 	}, cost)
 	if err != nil {
-		return posting.Voucher{}, err
+		return posting.Voucher{}, false, err
 	}
 	var out struct {
 		Type, Counterparty, Bank, Date string
@@ -207,13 +235,13 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 		Confident                      bool
 	}
 	if err := json.Unmarshal([]byte(textOf(msg)), &out); err != nil {
-		return posting.Voucher{}, err
+		return posting.Voucher{}, false, err
 	}
-	if !out.Confident || out.Amount <= 0 {
-		return posting.Voucher{}, fmt.Errorf("not confident")
+	if out.Amount <= 0 {
+		return posting.Voucher{}, false, fmt.Errorf("no amount")
 	}
 	amt := math.Round(out.Amount*100) / 100
-	v := posting.Voucher{Type: out.Type, Date: out.Date, Narration: strings.TrimSpace(text)}
+	v = posting.Voucher{Type: out.Type, Date: out.Date, Narration: strings.TrimSpace(text)}
 	if out.Type == "Payment" {
 		v.Entries = []posting.Entry{{Ledger: out.Counterparty, Amount: -amt}, {Ledger: out.Bank, Amount: amt}}
 	} else {
@@ -224,7 +252,7 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 			v.Party = l.Name
 		}
 	}
-	return v, nil
+	return v, out.Confident, nil
 }
 
 // ValidateDraft re-checks a voucher against the books. Called on preview and

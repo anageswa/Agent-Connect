@@ -7,6 +7,8 @@ var alCat = map[string][3]string{
 	"al.fired.overdue": {"🔔 %s: dues older than %d days are now %s.", "🔔 %s: %d दिन से पुराना बकाया अब %s है।", "🔔 %s: %d நாட்களுக்கு மேல் பழைய நிலுவை இப்போது %s."},
 	"al.fired.balance": {"🔔 %s is down to %s (your alert: below %s).", "🔔 %s घटकर %s रह गया (आपका अलर्ट: %s से कम)।", "🔔 %s %s ஆகக் குறைந்தது (உங்கள் அலர்ட்: %s-க்குக் கீழ்)."},
 	"al.fired.bills":   {"🔔 Supplier bills worth %s fall due within %d days:", "🔔 %s के सप्लायर बिल %d दिन में देय हैं:", "🔔 %s மதிப்புள்ள சப்ளையர் பில்கள் %d நாட்களுக்குள் செலுத்த வேண்டும்:"},
+	"pu.alert":         {"🔔 Alert", "🔔 अलर्ट", "🔔 அலர்ட்"},
+	"pu.test":          {"Notifications are on for this device. Alerts and entry updates will appear here.", "इस डिवाइस पर सूचनाएँ चालू हैं। अलर्ट और एंट्री अपडेट यहाँ दिखेंगे।", "இந்தச் சாதனத்தில் அறிவிப்புகள் இயக்கப்பட்டன. அலர்ட்களும் பதிவு மாற்றங்களும் இங்கே வரும்."},
 	"al.allcustomers":  {"All customers", "सभी ग्राहक", "அனைத்து வாடிக்கையாளர்கள்"},
 	"al.bankcash":      {"Total bank & cash", "कुल बैंक और कैश", "மொத்த வங்கி & ரொக்கம்"},
 	"al.fresh":         {"as of the last Tally sync", "आख़िरी Tally सिंक के अनुसार", "கடைசி Tally ஒத்திசைவின்படி"},

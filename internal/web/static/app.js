@@ -86,6 +86,7 @@ const ICONS = {
   check: "M20 6L9 17l-5-5",
   more: "M4 6h16M4 12h16M4 18h10",
   upload: "M12 16V4M7 9l5-5 5 5M4 20h16",
+  bell: "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 3.4 0",
 };
 function icon(name, cls = "ico") {
   return el("svg", { class: cls, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
@@ -264,7 +265,7 @@ function shell(content) {
         icon(k), el("span", { class: "lbl" }, label), k === "entries" && pending ? el("span", { class: "badge-count" }, pending) : null)]).filter(Boolean));
   // Phones: a bottom tab bar with the four everyday pages, and "More" for the rest.
   const TABS = ["dashboard", "ask", "entries", "reports"];
-  const signOut = async () => { await api("/api/logout", { method: "POST" }); S.me = null; render(); };
+  const signOut = async () => { await pushOff().catch(() => {}); await api("/api/logout", { method: "POST" }); S.me = null; S.notes = null; setAppBadge(0); render(); };
   function openMore() {
     const close = () => bg.remove();
     const bg = el("div", { class: "sheet-bg", onclick: (e) => { if (e.target === bg) close(); } },
@@ -299,11 +300,117 @@ function shell(content) {
           el("button", { class: "btn sm", onclick: signOut }, "Sign out")))),
     el("main", { class: "main" },
       el("div", { class: "topbar" }, el("h1", {}, PAGES.find(([k]) => k === S.page)[1]), langSelect(), sel,
-        co ? el("span", { class: "sync" }, el("i", { class: "dot", "aria-hidden": "true" }), "Synced from Tally " + ago(S.dashboard ? S.dashboard.last_sync : co.last_sync)) : null),
+        co ? el("span", { class: "sync" }, el("i", { class: "dot", "aria-hidden": "true" }), "Synced from Tally " + ago(S.dashboard ? S.dashboard.last_sync : co.last_sync)) : null,
+        bellButton()),
       installBar(),
       content),
     tabbar);
 }
+
+// ---------- notifications: the bell, and push to this device ----------
+// The bell lists alerts and entry updates (latest 50). Push shows them on the
+// phone or laptop even when the app is closed; payloads are encrypted to this
+// browser by the server (Web Push), and the service worker shows them.
+function bellButton() {
+  const n = (S.notes || []).filter((x) => !x.read).length;
+  return el("button", { class: "bell", onclick: openNotifications, "aria-label": "Notifications", "aria-haspopup": "dialog" },
+    icon("bell"), n ? el("span", { class: "badge-count" }, n > 9 ? "9+" : n) : null);
+}
+function setAppBadge(n) { try { if (n && navigator.setAppBadge) navigator.setAppBadge(n); else if (navigator.clearAppBadge) navigator.clearAppBadge(); } catch { /* unsupported */ } }
+async function refreshBell() {
+  if (!S.me || !S.company) return;
+  try { S.notes = await api("/api/notifications?" + q({ company: S.company, all: "1" })); } catch { return; }
+  const b = $(".topbar .bell"); if (b) b.replaceWith(bellButton());
+  setAppBadge(S.notes.filter((x) => !x.read).length);
+  const list = $(".notif-list"); if (list) list.replaceWith(notifList());
+}
+function notifList() {
+  const notes = S.notes || [];
+  if (!notes.length) return el("div", { class: "notif-list" }, el("p", { class: "muted notif-empty" }, "No notifications yet. Alerts you create and updates on entries will show up here."));
+  return el("div", { class: "notif-list" }, notes.map((n) => el("button", { class: "notif-item" + (n.read ? "" : " unread"), onclick: async () => {
+    if (!n.read) await api("/api/notifications/read", { method: "POST", body: { ids: [n.id] } }).catch(() => {});
+    n.read = true; closeSheets(); const to = (n.url || "/#/dashboard").slice(1);
+    if (location.hash === to) render(); else location.hash = to; refreshBell();
+  } }, el("i", { class: "notif-dot", "aria-hidden": "true" }), el("span", { class: "notif-text" }, el("span", { class: "notif-body no-tr" }, n.body), el("span", { class: "small muted" }, ago(n.created_at))))));
+}
+function closeSheets() { document.querySelectorAll(".sheet-bg").forEach((x) => x.remove()); }
+async function openNotifications() {
+  const close = () => bg.remove();
+  const push = el("div", { class: "notif-push" });
+  const bg = el("div", { class: "sheet-bg notif-bg", onclick: (e) => { if (e.target === bg) close(); } },
+    el("div", { class: "sheet notif-sheet", role: "dialog", "aria-modal": "true", "aria-label": "Notifications" },
+      el("div", { class: "sheet-grip", "aria-hidden": "true" }),
+      el("div", { class: "notif-head" }, el("h2", {}, "Notifications"),
+        el("button", { class: "btn sm", onclick: async () => { await api("/api/notifications/read", { method: "POST", body: { all: true, company: S.company } }).catch(() => {}); refreshBell(); } }, "Mark all read")),
+      push, notifList()));
+  document.body.append(bg);
+  swipeToClose(bg.querySelector(".sheet"), close);
+  bg.querySelector(".notif-head .btn").focus();
+  const st = await pushState();
+  if (st === "off") push.replaceChildren(el("div", { class: "note info row" }, el("span", { class: "grow" }, "Get these on this device, even when the app is closed."),
+    el("button", { class: "btn sm primary", onclick: async () => { try { await pushOn(); push.replaceChildren(el("p", { class: "note good" }, "✓ Notifications are on for this device.")); } catch (e) { push.replaceChildren(el("p", { class: "note bad" }, e.message)); } } }, "Turn on")));
+  else if (st === "ios-install") push.replaceChildren(el("p", { class: "note info small" }, "On iPhone, first add this app to your Home Screen (Share → Add to Home Screen), then turn on notifications."));
+  refreshBell();
+}
+
+const pushSupported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const b64uBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+const sameKey = (sub, key) => { const a = sub.options && sub.options.applicationServerKey; if (!a) return false; const x = new Uint8Array(a), y = b64uBytes(key); return x.length === y.length && x.every((v, i) => v === y[i]); };
+
+// unsupported | ios-install | server-off | denied | on | off
+async function pushState() {
+  if (!pushSupported()) return isIOS() && !isStandalone() ? "ios-install" : "unsupported";
+  const k = await api("/api/push/key").catch(() => ({}));
+  if (!k.enabled) return "server-off";
+  if (Notification.permission === "denied") return "denied";
+  const reg = await navigator.serviceWorker.getRegistration();
+  const sub = reg && await reg.pushManager.getSubscription();
+  return sub && Notification.permission === "granted" && sameKey(sub, k.key) ? "on" : "off";
+}
+async function registerSub(sub) {
+  const j = sub.toJSON();
+  await api("/api/push/subscribe", { method: "POST", body: { endpoint: j.endpoint, keys: j.keys, lang: uiLang(), label: deviceLabel() } });
+}
+async function pushOn() {
+  if (!pushSupported()) throw new Error(isIOS() ? "On iPhone, first add this app to your Home Screen (Share → Add to Home Screen), then turn on notifications." : "This browser can't show notifications.");
+  if (inAppBrowser()) throw new Error("Open this page in Chrome or Safari to turn on notifications.");
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") throw new Error("Notifications are blocked for this site. Allow them in the browser's site settings, then try again.");
+  const k = await api("/api/push/key");
+  if (!k.enabled) throw new Error("Notifications aren't set up on this server yet.");
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && !sameKey(sub, k.key)) { await sub.unsubscribe(); sub = null; }
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uBytes(k.key) });
+  await registerSub(sub);
+}
+async function pushOff() {
+  if (!pushSupported()) return;
+  const reg = await navigator.serviceWorker.getRegistration();
+  const sub = reg && await reg.pushManager.getSubscription();
+  if (!sub) return;
+  await api("/api/push/unsubscribe", { method: "POST", body: { endpoint: sub.endpoint } }).catch(() => {});
+  await sub.unsubscribe();
+}
+// On every start: keep this device's registration current (language, a
+// rotated key, a server that lost it).
+async function syncPush() {
+  try {
+    if (!pushSupported() || Notification.permission !== "granted") return;
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = reg && await reg.pushManager.getSubscription();
+    if (!sub) return;
+    const k = await api("/api/push/key");
+    if (!k.enabled) return;
+    if (!sameKey(sub, k.key)) { await pushOn(); return; }
+    await registerSub(sub);
+  } catch { /* best effort */ }
+}
+if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", (e) => {
+  const m = e.data || {};
+  if (m.type === "notification") { refreshBell(); if (S.page === "dashboard" || S.page === "entries") { S.dashboard = null; render(); } }
+  if (m.type === "open" && /^\/#\/[a-z]{1,20}$/.test(m.url || "")) { closeSheets(); const to = m.url.slice(1); if (location.hash === to) render(); else location.hash = to; }
+});
 
 // ---------- dashboard ----------
 async function alertsBanner() {
@@ -647,7 +754,7 @@ async function entriesView() {
           catch (x) { preview.append(el("div", { class: "note bad" }, x.message)); e.target.disabled = false; }
         } }, "Submit for approval")));
       }
-      preview.replaceChildren(el("div", { class: "card" }, kids));
+      preview.replaceChildren(v && v.entries ? el("div", { class: "card" }, kids) : el("div", {}, kids)); // a plain message needs no box around it
     } catch (e) { preview.replaceChildren(el("div", { class: "note bad" }, e.message)); }
   }
 
@@ -936,7 +1043,23 @@ async function packsView() {
 // ---------- settings ----------
 async function settingsView() {
   const d = await api("/api/security");
-  const mfa = el("div", {}), wa = el("div", {}), toks = el("div", {}), devs = el("div", {}), alerts = el("div", {});
+  const mfa = el("div", {}), wa = el("div", {}), toks = el("div", {}), devs = el("div", {}), alerts = el("div", {}), notif = el("div", {});
+  async function drawNotif() {
+    const st = await pushState();
+    const test = el("button", { class: "btn sm", onclick: async () => { try { await api("/api/push/test", { method: "POST" }); } catch (e) { alertModal(e.message); } } }, "Send a test");
+    const on = el("button", { class: "btn primary", onclick: async () => { try { await pushOn(); } catch (e) { alertModal(e.message); } drawNotif(); } }, "Turn on notifications");
+    const off = el("button", { class: "btn sm", onclick: async () => { await pushOff().catch(() => {}); drawNotif(); } }, "Turn off");
+    const what = el("p", { class: "small muted" }, "Alerts that fire, entries waiting for your approval, and entries posted or rejected. Shown on this device even when the app is closed.");
+    const views = {
+      on: [el("div", { class: "row" }, el("span", { class: "note good grow" }, "✓ On for this device"), test, off)],
+      off: [on],
+      denied: [el("p", { class: "note warn" }, "Notifications are blocked for this site. Allow them in the browser's site settings, then come back here.")],
+      "ios-install": [el("p", { class: "note info" }, "On iPhone, first add this app to your Home Screen (Share → Add to Home Screen), then turn on notifications.")],
+      "server-off": [el("p", { class: "note info" }, "Notifications aren't set up on this server yet.")],
+      unsupported: [el("p", { class: "note info" }, "This browser can't show notifications. Use Chrome, Edge, Firefox or Safari.")],
+    };
+    notif.replaceChildren(...(views[st] || views.unsupported), what);
+  }
   async function drawAlerts() {
     try {
       const ws = await api("/api/watches?" + q({ company: S.company }));
@@ -1005,10 +1128,11 @@ async function settingsView() {
       d.tokens.length ? table(["Name", "Expires", "Last used", ""], d.tokens.map((t) => [t.Name, new Date(t.Expires).toLocaleDateString("en-IN"), t.LastUsed ? ago(t.LastUsed) : "never",
         el("button", { class: "btn sm danger", onclick: async () => { await api(`/api/tokens/${t.ID}/revoke`, { method: "POST" }); d.tokens = d.tokens.filter((x) => x.ID !== t.ID); drawTokens(); } }, "Revoke")])) : "");
   }
-  drawMFA(d.mfa_enabled); drawWA(); drawTokens(); drawDevices(); drawAlerts();
+  drawMFA(d.mfa_enabled); drawWA(); drawTokens(); drawDevices(); drawAlerts(); drawNotif();
   return el("div", { class: "grid" },
     el("div", { class: "card" }, el("h2", {}, "Two-step login"), mfa),
     el("div", { class: "card" }, el("h2", {}, "WhatsApp"), wa),
+    el("div", { class: "card" }, el("h2", {}, "Notifications"), notif),
     el("div", { class: "card" }, el("h2", {}, "My alerts"), alerts),
     S.me.role === "owner" ? el("div", { class: "card" }, el("h2", {}, "Approval devices"), devs) : null,
     S.me.role !== "viewer" ? el("div", { class: "card" }, el("h2", {}, "Claude & ChatGPT connector (MCP)"), el("p", { class: "small muted" }, "Let your own Claude or ChatGPT read this company's reports. Read-only, one company per token, expires in 30 days."), toks) : null);
@@ -1033,6 +1157,7 @@ async function render() {
     if (changed) content.classList.add("page-enter");
     app.replaceChildren(shell(content));
     S.shown = S.page; S.renderedAt = Date.now();
+    if (!S.notes || S.notesCo !== S.company || Date.now() - (S.notesAt || 0) > 30000) { S.notesCo = S.company; S.notesAt = Date.now(); refreshBell(); }
   } catch (e) { app.replaceChildren(shell(el("div", { class: "note bad" }, e.message))); }
 }
 
@@ -1085,7 +1210,9 @@ async function boot() {
     S.company = S.me.companies.some((c) => c.guid === saved) ? saved : (S.me.companies[0] || {}).guid;
   }
   render();
+  if (S.me) syncPush();
 }
+setInterval(() => { if (document.visibilityState === "visible" && S.me) refreshBell(); }, 60000);
 
 applyTheme(); syncThemeColor();
 // Installable app (PWA): the service worker caches only the app shell, never API data.

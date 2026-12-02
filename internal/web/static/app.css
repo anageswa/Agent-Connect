@@ -488,3 +488,38 @@ a, button, .btn, .chip, .nav a, .tabbar a, .tabbar button, .sheet-nav a, select,
   font-size: 13.5px; color: var(--text-primary); }
 .install-bar .ico { flex: none; color: var(--accent); }
 .main > .install-bar { margin: 0 0 14px; }
+
+/* ---------- notifications: bell + panel ---------- */
+.bell { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; border-radius: 10px;
+  background: var(--surface-1); border: 1px solid var(--border); color: var(--text-secondary); cursor: pointer; padding: 0; flex: none; }
+.bell:hover { color: var(--text-primary); border-color: var(--border-strong); }
+.bell svg { width: 19px; height: 19px; }
+.bell .badge-count { position: absolute; top: -6px; right: -6px; font-size: 10px; line-height: 16px; min-width: 16px; padding: 0 4px; box-shadow: 0 0 0 2px var(--bg); }
+.notif-head { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
+.notif-head h2 { margin: 0; flex: 1; font-size: 17px; }
+.notif-push { margin-bottom: 8px; }
+.notif-push .note { margin: 0 0 6px; }
+.notif-push .row { gap: 10px; align-items: center; }
+.notif-list { display: flex; flex-direction: column; }
+.notif-empty { padding: 18px 4px; }
+.notif-item { display: flex; gap: 10px; align-items: flex-start; text-align: left; width: 100%; padding: 12px 8px; border: 0; border-top: 1px solid var(--border);
+  background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer; border-radius: 10px; min-height: 48px; }
+.notif-item:first-child { border-top: 0; }
+.notif-item:hover { background: var(--surface-2); }
+.notif-item.unread { color: var(--text-primary); }
+.notif-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 7px; flex: none; background: transparent; }
+.notif-item.unread .notif-dot { background: var(--accent); }
+.notif-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.notif-body { white-space: pre-line; overflow-wrap: anywhere; font-size: 14px; line-height: 1.45; }
+.notif-item.unread .notif-body { font-weight: 500; }
+/* tablets and laptops: a panel under the bell instead of a bottom sheet */
+@media (min-width: 641px) {
+  .notif-bg { align-items: flex-start; justify-content: flex-end; background: rgba(13, 20, 36, .18); }
+  .notif-bg .sheet { width: 420px; max-width: calc(100vw - 32px); margin: 72px 28px 0 0; border-radius: 14px; max-height: min(640px, calc(100vh - 96px));
+    padding: 16px; animation: notif-in .14s ease-out; border: 1px solid var(--border); }
+  .notif-bg .sheet-grip { display: none; }
+}
+@keyframes notif-in { from { transform: translateY(-6px); opacity: .6; } }
+@media (max-width: 640px) {
+  .bell { width: 36px; height: 36px; background: transparent; border-color: transparent; }
+}

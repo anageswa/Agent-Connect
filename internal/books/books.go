@@ -407,8 +407,12 @@ func MatchLedger(ledgers []Ledger, text string, groups ...string) (Ledger, bool)
 			score = 100 + len(n)
 		} else {
 			for _, w := range strings.Fields(n) {
-				if len(w) >= 4 && !stop[w] && strings.Contains(t, " "+w+" ") {
+				switch {
+				case len(w) < 4 || stop[w]:
+				case strings.Contains(t, " "+w+" "):
 					score += len(w)
+				case typoIn(t, w):
+					score += len(w) - 1 // "Kham" for "Khan": counts, a little less than an exact word
 				}
 			}
 		}
@@ -417,6 +421,35 @@ func MatchLedger(ledgers []Ledger, text string, groups ...string) (Ledger, bool)
 		}
 	}
 	return best, bestScore >= 4
+}
+
+// typoIn reports whether text has a word one edit away from w (same first
+// letter, so short names don't drift to unrelated ones).
+func typoIn(text, w string) bool {
+	for _, x := range strings.Fields(text) {
+		if x[0] == w[0] && len(x) >= 4 && oneEdit(x, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// oneEdit: a and b differ by exactly one substitution, insertion or deletion.
+func oneEdit(a, b string) bool {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	if len(b)-len(a) > 1 || a == b {
+		return false
+	}
+	i := 0
+	for i < len(a) && a[i] == b[i] {
+		i++
+	}
+	if len(a) == len(b) {
+		return a[i+1:] == b[i+1:]
+	}
+	return a[i:] == b[i+1:]
 }
 
 var stop = map[string]bool{"traders": true, "sons": true, "charges": true, "account": true, "current": true,

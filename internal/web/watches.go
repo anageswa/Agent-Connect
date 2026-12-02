@@ -214,22 +214,33 @@ func (s *Server) handleWatchStop(w http.ResponseWriter, r *http.Request, sess Se
 	jsonOut(w, map[string]string{"status": "stopped"})
 }
 
+// handleNotifications lists the user's notifications for a company:
+// by default unread alerts (the dashboard card); with all=1 the latest 50 of
+// every kind, read or not (the bell).
 func (s *Server) handleNotifications(w http.ResponseWriter, r *http.Request, sess Session) {
 	type note struct {
 		ID        string    `json:"id"`
+		Kind      string    `json:"kind"`
 		Body      string    `json:"body"`
+		URL       *string   `json:"url"`
+		Read      bool      `json:"read"`
 		CreatedAt time.Time `json:"created_at"`
+	}
+	q := `SELECT id::text, kind, body, url, read_at IS NOT NULL, created_at FROM app.notifications
+		WHERE user_id = $1 AND company_guid = $2 AND read_at IS NULL AND kind = 'alert' ORDER BY created_at DESC LIMIT 20`
+	if r.URL.Query().Get("all") == "1" {
+		q = `SELECT id::text, kind, body, url, read_at IS NOT NULL, created_at FROM app.notifications
+			WHERE user_id = $1 AND company_guid = $2 ORDER BY created_at DESC LIMIT 50`
 	}
 	var out []note
 	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
-		rows, err := tx.Query(r.Context(), `SELECT id::text, body, created_at FROM app.notifications
-			WHERE user_id = $1 AND company_guid = $2 AND read_at IS NULL ORDER BY created_at DESC LIMIT 20`, sess.UserID, company(r))
+		rows, err := tx.Query(r.Context(), q, sess.UserID, company(r))
 		if err != nil {
 			return err
 		}
 		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (note, error) {
 			var x note
-			return x, r.Scan(&x.ID, &x.Body, &x.CreatedAt)
+			return x, r.Scan(&x.ID, &x.Kind, &x.Body, &x.URL, &x.Read, &x.CreatedAt)
 		})
 		return err
 	})
@@ -243,15 +254,23 @@ func (s *Server) handleNotifications(w http.ResponseWriter, r *http.Request, ses
 	jsonOut(w, out)
 }
 
+// handleNotificationsRead marks the given notifications (or, with all, every
+// notification of the company) as read.
 func (s *Server) handleNotificationsRead(w http.ResponseWriter, r *http.Request, sess Session) {
 	var in struct {
-		IDs []string `json:"ids"`
+		IDs     []string `json:"ids"`
+		All     bool     `json:"all"`
+		Company string   `json:"company"`
 	}
 	if err := decode(r, &in); err != nil || len(in.IDs) > 100 {
 		jsonErr(w, 400, "bad request")
 		return
 	}
 	_ = s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
+		if in.All {
+			_, err := tx.Exec(r.Context(), `UPDATE app.notifications SET read_at = now() WHERE user_id = $1 AND read_at IS NULL AND company_guid = $2`, sess.UserID, in.Company)
+			return err
+		}
 		_, err := tx.Exec(r.Context(), `UPDATE app.notifications SET read_at = now() WHERE user_id = $1 AND read_at IS NULL AND id::text = ANY($2)`, sess.UserID, in.IDs)
 		return err
 	})
@@ -290,7 +309,11 @@ func watchMessage(lang, company string, w books.WatchRule, res books.WatchResult
 	return s + "\n— " + company + " · " + T("al.fresh")
 }
 
-type watchDelivery struct{ userID, lang, body string }
+type watchDelivery struct {
+	userID, watchID, lang, body, company string
+	rule                                 books.WatchRule
+	res                                  books.WatchResult
+}
 
 // runWatches checks every company whose data changed since its watches were
 // last checked (claimed atomically, so each sync is checked once).
@@ -348,7 +371,7 @@ func (s *Server) runWatches(ctx context.Context) {
 						VALUES (current_setting('app.tenant_id')::uuid, $1, $2, $3, $4)`, x.user, c.guid, x.id, body); err != nil {
 						return err
 					}
-					out = append(out, watchDelivery{x.user, x.lang, body})
+					out = append(out, watchDelivery{x.user, x.id, x.lang, body, cname, x.rule, res})
 				} else if armed != x.armed || !active {
 					if _, err := tx.Exec(ctx, `UPDATE app.watches SET armed = $2, active = $3 WHERE id = $1`, x.id, armed, active); err != nil {
 						return err
@@ -370,13 +393,16 @@ func (s *Server) runWatches(ctx context.Context) {
 	}
 }
 
-// deliverWatches sends fired alerts on WhatsApp to users who linked a number
-// (the in-app notification is already stored).
+// deliverWatches pushes fired alerts to the user's devices and sends them on
+// WhatsApp to users who linked a number (the in-app notification is already stored).
 func (s *Server) deliverWatches(ctx context.Context, tenant string, ds []watchDelivery) {
-	if s.wa == nil {
-		return
-	}
 	for _, d := range ds {
+		s.pushUser(ctx, tenant, d.userID, func(lang string) pushMsg {
+			return pushMsg{Title: i18n.T(lang, "pu.alert"), Body: watchMessage(lang, d.company, d.rule, d.res), URL: "/#/dashboard", Tag: "alert-" + d.watchID}
+		})
+		if s.wa == nil {
+			continue
+		}
 		var phone string
 		if err := s.scoped(ctx, tenant, func(tx pgx.Tx) error {
 			return tx.QueryRow(ctx, `SELECT wa_phone FROM app.users WHERE id = $1 AND wa_phone IS NOT NULL`, d.userID).Scan(&phone)

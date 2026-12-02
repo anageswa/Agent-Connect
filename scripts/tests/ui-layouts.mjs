@@ -4,7 +4,8 @@
 import { createRequire } from "module";
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_CORE || "/opt/homebrew/lib/node_modules/rea-agents/node_modules/playwright-core");
-const OUT = process.argv[2], B = "http://127.0.0.1:8080";
+import { mkdtempSync } from "fs"; import { tmpdir } from "os"; import { join } from "path";
+const OUT = process.argv[2] || mkdtempSync(join(tmpdir(), "ui-layouts-")), B = "http://127.0.0.1:8080"; // screenshots go to a temp folder unless one is given
 const browser = await chromium.launch({ executablePath: process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true });
 const devices = {
   phone: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },

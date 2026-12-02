@@ -14,6 +14,7 @@ Last updated: 1 Dec 2026. Status: ✅ done · 🔜 next · 📋 planned · ⏸ p
 | 👤 | Test on real TallyPrime (Windows laptop) | See §1.1 for exactly what to check. |
 | 👤 | Native Tamil speaker reviews the translations | `internal/i18n/i18n.go` (server) and `internal/web/static/i18n.js` (browser). |
 | 👤 | WhatsApp Business account | Meta Business verification, a phone number, and a permanent access token; set the `WA_*` variables (see README). |
+| 👤 | Push notifications in production | Set `WEB_VAPID_KEY_FILE` to a path that survives deploys (the key is created on first start; losing it means every device must turn notifications on again). Optionally set `WEB_PUSH_CONTACT` (mailto: or https:). Needs HTTPS. Try it on a real Android phone and on an iPhone (iOS 16.4+, after Add to Home Screen). |
 | 👤 | Pitch docs: fill in founder bio and raise amount | Two pitch docs on claude.ai: the AgentLayer pitch and the Memory pitch. |
 
 ---
@@ -165,6 +166,34 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
   - `node scripts/tests/ui-alerts.mjs` (web app)
 - **Next:** alerts on GST due dates and sales targets; quiet hours; a daily digest instead of instant alerts.
 
+### 1.18 ✅ Push notifications and the bell (2 Dec 2026)
+- **What:** alerts that fire, entries waiting for approval (to owners), and entries posted, failed or rejected (to the drafter) now arrive as phone and laptop notifications, even when the app is closed. The same updates are in a bell in the top bar, with an unread count, the last 50 items, and "Mark all read". Tapping one opens the right screen. On installed apps the icon shows the unread count (Badging API).
+- **How:** standard Web Push, with no third-party service or library (`internal/webpush`):
+  - Payloads are encrypted to each browser's key (RFC 8291, aes128gcm), so Google, Apple and Mozilla relay them without being able to read them. Checked against the RFC's own test vector.
+  - The server signs each request with VAPID (RFC 8292). The key is kept in `WEB_VAPID_KEY_FILE`, mode 600.
+- **Safety:**
+  - The server only sends to known push services (FCM, Apple, Mozilla, Windows), never to arbitrary URLs.
+  - Signing out stops this browser's notifications. A browser that signs in to another account, even in another tenant, leaves the previous account (`push_release`), so a shared PC never gets someone else's alerts.
+  - Devices the push service reports as gone (404/410) are deleted. At most 10 devices per user.
+  - A notification can only open a screen of this app.
+- **Language:** each device gets messages in its own app language.
+- **Delivery order:** in-app, then push, then WhatsApp. Entry updates now also reach people who haven't linked WhatsApp.
+- **iPhone:** web push works only for an app added to the Home Screen (iOS 16.4+). The app explains this when it's needed.
+- **Known limits:**
+  - Lock screens show the text, including amounts. A "hide amounts on the lock screen" option is a possible follow-up.
+  - There are no quiet hours yet.
+- **Tests:**
+  - `go test ./internal/webpush` (RFC 8291 vector, VAPID signature, key file, endpoint allowlist)
+  - `scripts/tests/run-push-tests.sh` (22 checks: a mock push service, decrypted the way a browser would; covers test, pending, posted and alert pushes, 410 cleanup, account switch and unsubscribe)
+  - `node scripts/tests/ui-notifications.mjs` (bell and panel on laptop and phone)
+
+### 1.19 ✅ Drafting reads bank phrasing and typos (2 Dec 2026)
+- "HDFC account debited" counts as a payment, and "credited" or "deposited" as a receipt.
+- Party names tolerate a one-letter typo: "Kham hardware" finds Khan Hardware.
+- When the AI isn't sure, it shows its best guess with a "please check" warning instead of nothing.
+- When reading fails, the message says what was missing: the amount, the direction (paid or received) or the party.
+- Tests: `go test ./internal/assistant -run Draft`.
+
 ## 2. Organisation memory (a separate product; pitch doc exists)
 
 ✅ **Done:** schema v0.4 in `internal/db/schema.sql`: `app.mem_*` tables under forced row-level security.
@@ -244,4 +273,6 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
 | Web API + feature parity (61 checks, each on a fresh demo; parity spends a few cents on one Claude bill read) | `scripts/tests/run-web-tests.sh` |
 | WhatsApp, every flow incl. alerts (59 checks; one Claude bill read) | `scripts/tests/run-wa-tests.sh` |
 | Alerts in the web app (fresh demo) | `node scripts/tests/ui-alerts.mjs` |
+| Push notifications (22 checks; mock push service, decrypts like a browser; no AI) | `scripts/tests/run-push-tests.sh` |
+| Bell and notifications panel, laptop and phone (fresh demo) | `node scripts/tests/ui-notifications.mjs` |
 | Approval devices: API (15) and real Chrome (10), on a fresh demo | `node scripts/tests/devices-e2e.mjs`, `node scripts/tests/ui-devices.mjs` |

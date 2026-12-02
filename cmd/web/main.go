@@ -23,6 +23,7 @@ import (
 
 	"agentlayer/internal/assistant"
 	"agentlayer/internal/web"
+	"agentlayer/internal/webpush"
 )
 
 func main() {
@@ -71,6 +72,26 @@ func main() {
 		_, _ = rand.Read(dataKey)
 		log.Warn("WEB_DATA_KEY not set (64 hex chars); using a random key, so two-step login secrets won't survive a restart")
 	}
+	// Push notifications: the VAPID key must persist (devices subscribe to it).
+	var push *webpush.Sender
+	if kf := os.Getenv("WEB_VAPID_KEY_FILE"); kf != "" {
+		keys, err := webpush.LoadOrCreate(kf)
+		if err != nil {
+			log.Error("push key", "err", err)
+			os.Exit(1)
+		}
+		subject := os.Getenv("WEB_PUSH_CONTACT") // mailto: or https:// contact for push services
+		if subject == "" {
+			subject = os.Getenv("WEB_PUBLIC_URL")
+		}
+		push = &webpush.Sender{Keys: keys, Subject: subject, TestOrigin: os.Getenv("WEB_PUSH_TEST_ORIGIN")}
+		log.Info("push notifications enabled")
+		if push.TestOrigin != "" {
+			log.Warn("TEST ONLY: push to a local endpoint allowed", "origin", push.TestOrigin)
+		}
+	} else {
+		log.Warn("WEB_VAPID_KEY_FILE not set: push notifications are off")
+	}
 	claude := assistant.NewClaude(os.Getenv("ANTHROPIC_API_KEY"), assistant.Models{Analysis: *analysis, Classifier: *classifier, Vision: *vision})
 	if claude == nil {
 		log.Warn("ANTHROPIC_API_KEY not set: rules-only mode (standard questions work, AI analysis and AI drafting are off)")
@@ -81,7 +102,7 @@ func main() {
 		log.Warn("DEMO MODE: approver keys will be written to a local file for the connector; never use in production", "file", *demoApprovers)
 	}
 	app := web.New(pool, claude, log, web.Config{Secret: secret, SecureCookies: *secure, ShowCostOverride: *showCost,
-		DemoApproversFile: *demoApprovers, DataKey: dataKey})
+		DemoApproversFile: *demoApprovers, DataKey: dataKey, Push: push})
 	go app.RunScheduler(ctx)
 	srv := &http.Server{
 		Addr:              *addr,

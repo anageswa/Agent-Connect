@@ -800,3 +800,56 @@ GRANT UPDATE (read_at) ON app.notifications TO web_app;
 ALTER TABLE app.wa_pending DROP CONSTRAINT IF EXISTS wa_pending_kind_check;
 ALTER TABLE app.wa_pending ADD CONSTRAINT wa_pending_kind_check CHECK (kind IN ('draft','bankrec','quote','watch'));
 RESET ROLE;
+
+-- ===================== Push notifications (v0.8) =====================
+-- Web Push subscriptions: one row per browser/phone that allowed notifications.
+-- The endpoint is a capability URL known only to that browser; payloads are
+-- encrypted to the browser's key (RFC 8291), so the push service can't read them.
+SET ROLE agentlayer_owner;
+CREATE TABLE IF NOT EXISTS app.push_subs (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id   uuid NOT NULL REFERENCES app.tenants(id),
+  user_id     uuid NOT NULL REFERENCES app.users(id) ON DELETE CASCADE,
+  endpoint    text NOT NULL UNIQUE CHECK (length(endpoint) <= 1000),
+  p256dh      text NOT NULL CHECK (length(p256dh) <= 200),
+  auth        text NOT NULL CHECK (length(auth) <= 100),
+  lang        text NOT NULL DEFAULT 'ta' CHECK (lang IN ('en','hi','ta')),
+  label       text NOT NULL DEFAULT '' CHECK (length(label) <= 60),
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  last_ok_at  timestamptz
+);
+CREATE INDEX IF NOT EXISTS push_subs_user ON app.push_subs (user_id);
+ALTER TABLE app.push_subs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app.push_subs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON app.push_subs;
+CREATE POLICY tenant_isolation ON app.push_subs
+  USING      (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+DROP POLICY IF EXISTS owner_release ON app.push_subs;
+CREATE POLICY owner_release ON app.push_subs FOR ALL TO agentlayer_owner USING (true) WITH CHECK (true);
+GRANT SELECT, INSERT, DELETE ON app.push_subs TO web_app;
+GRANT UPDATE (user_id, p256dh, auth, lang, label, last_ok_at) ON app.push_subs TO web_app;
+
+-- A browser that signs in to another account (possibly another tenant) takes
+-- its endpoint with it: the old registration is dropped wherever it is, so one
+-- browser never receives two accounts' notifications. Only the browser itself
+-- knows its endpoint, so this can't be used against anyone else.
+CREATE OR REPLACE FUNCTION app.push_release(p_endpoint text)
+RETURNS void LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  DELETE FROM app.push_subs WHERE endpoint = p_endpoint
+$$;
+REVOKE ALL ON FUNCTION app.push_release(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.push_release(text) TO web_app;
+
+-- Notifications now also cover entry updates (awaiting approval, posted, ...)
+-- and carry the screen to open.
+ALTER TABLE app.notifications ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'alert';
+ALTER TABLE app.notifications ADD COLUMN IF NOT EXISTS url text;
+DO $$ BEGIN
+  ALTER TABLE app.notifications ADD CONSTRAINT notifications_kind_chk CHECK (kind IN ('alert','entry','test'));
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+  ALTER TABLE app.notifications ADD CONSTRAINT notifications_url_chk CHECK (url IS NULL OR url ~ '^/#/[a-z]{1,20}$');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE INDEX IF NOT EXISTS notifications_user_recent ON app.notifications (user_id, created_at DESC);
+RESET ROLE;
