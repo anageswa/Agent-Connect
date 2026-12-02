@@ -707,3 +707,96 @@ SELECT u.approver_key_id, u.tenant_id, u.id, u.approver_spki, 'First device', tr
 FROM app.users u WHERE u.approver_key_id IS NOT NULL
 ON CONFLICT (key_id) DO NOTHING;
 RESET ROLE;
+
+-- ===================== Alerts / watches (v0.7) =====================
+-- "Remind me when I receive payment from X", "alert me if stock of Y drops
+-- below 50". Read-only checks on synced data; no approval needed.
+ALTER TABLE IF EXISTS app.watches OWNER TO agentlayer_owner;
+ALTER TABLE IF EXISTS app.watch_runs OWNER TO agentlayer_owner;
+ALTER TABLE IF EXISTS app.notifications OWNER TO agentlayer_owner;
+SET ROLE agentlayer_owner;
+CREATE TABLE IF NOT EXISTS app.watches (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id     uuid NOT NULL REFERENCES app.tenants(id),
+  company_guid  text NOT NULL,
+  user_id       uuid NOT NULL REFERENCES app.users(id) ON DELETE CASCADE,
+  kind          text NOT NULL CHECK (kind IN ('payment_received','stock_below','overdue_above','balance_below','bill_due_in')),
+  params        jsonb NOT NULL CHECK (octet_length(params::text) <= 2000),
+  repeat        text NOT NULL DEFAULT 'once' CHECK (repeat IN ('once','rearm')),
+  armed         boolean NOT NULL DEFAULT true,
+  active        boolean NOT NULL DEFAULT true,
+  lang          text NOT NULL DEFAULT 'ta' CHECK (lang IN ('en','hi','ta')),
+  fired_count   integer NOT NULL DEFAULT 0,
+  last_fired_at timestamptz,
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS watches_company_active ON app.watches (tenant_id, company_guid) WHERE active;
+CREATE INDEX IF NOT EXISTS watches_user ON app.watches (user_id, created_at DESC);
+
+-- Which sync each company's watches were last checked against (one checker wins per sync).
+CREATE TABLE IF NOT EXISTS app.watch_runs (
+  tenant_id       uuid NOT NULL,
+  company_guid    text NOT NULL,
+  checked_sync_at timestamptz NOT NULL,
+  PRIMARY KEY (tenant_id, company_guid)
+);
+
+-- In-app notifications (alerts that fired), alongside WhatsApp.
+CREATE TABLE IF NOT EXISTS app.notifications (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id    uuid NOT NULL REFERENCES app.tenants(id),
+  user_id      uuid NOT NULL REFERENCES app.users(id) ON DELETE CASCADE,
+  company_guid text NOT NULL,
+  watch_id     uuid REFERENCES app.watches(id) ON DELETE SET NULL,
+  body         text NOT NULL CHECK (length(body) <= 2000),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  read_at      timestamptz
+);
+CREATE INDEX IF NOT EXISTS notifications_user_unread ON app.notifications (user_id, created_at DESC) WHERE read_at IS NULL;
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['watches','watch_runs','notifications'] LOOP
+    EXECUTE format('ALTER TABLE app.%I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE app.%I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON app.%I', t);
+    EXECUTE format($p$CREATE POLICY tenant_isolation ON app.%I
+      USING      (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+      WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)$p$, t);
+  END LOOP;
+END $$;
+-- The cross-tenant claim below runs as the owner.
+DROP POLICY IF EXISTS owner_claim ON app.watch_runs;
+CREATE POLICY owner_claim ON app.watch_runs FOR ALL TO agentlayer_owner USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS owner_claim_select ON app.watches;
+CREATE POLICY owner_claim_select ON app.watches FOR SELECT TO agentlayer_owner USING (true);
+DROP POLICY IF EXISTS owner_claim_select ON app.companies;
+CREATE POLICY owner_claim_select ON app.companies FOR SELECT TO agentlayer_owner USING (true);
+
+-- Returns companies with active watches whose data changed since their last
+-- check, marking them checked. Safe with many web replicas: each sync is
+-- claimed by exactly one of them.
+CREATE OR REPLACE FUNCTION app.claim_watch_checks()
+RETURNS TABLE (tenant_id uuid, company_guid text)
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = app, pg_temp AS $$
+  INSERT INTO app.watch_runs AS w (tenant_id, company_guid, checked_sync_at)
+  SELECT c.tenant_id, c.guid, c.last_sync_at FROM app.companies c
+  WHERE EXISTS (SELECT 1 FROM app.watches x WHERE x.tenant_id = c.tenant_id AND x.company_guid = c.guid AND x.active)
+  ON CONFLICT ON CONSTRAINT watch_runs_pkey DO UPDATE SET checked_sync_at = EXCLUDED.checked_sync_at
+    WHERE w.checked_sync_at IS DISTINCT FROM EXCLUDED.checked_sync_at
+  RETURNING w.tenant_id, w.company_guid
+$$;
+REVOKE ALL ON FUNCTION app.claim_watch_checks() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.claim_watch_checks() TO web_app;
+
+GRANT SELECT, INSERT ON app.watches TO web_app;
+GRANT UPDATE (armed, active, fired_count, last_fired_at) ON app.watches TO web_app;
+GRANT SELECT, INSERT, DELETE ON app.watch_runs TO web_app;
+GRANT SELECT, INSERT ON app.notifications TO web_app;
+GRANT UPDATE (read_at) ON app.notifications TO web_app;
+
+-- WhatsApp: an alert waiting for "Create alert".
+ALTER TABLE app.wa_pending DROP CONSTRAINT IF EXISTS wa_pending_kind_check;
+ALTER TABLE app.wa_pending ADD CONSTRAINT wa_pending_kind_check CHECK (kind IN ('draft','bankrec','quote','watch'));
+RESET ROLE;

@@ -135,6 +135,36 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
   - **Approvals already signed still post.** Removing a device doesn't recall approvals it already signed, because the draft guard forbids rewinding an approval the Tally PC may already be posting.
   - 👤 **Test on a real Android phone and iPhone,** opening approval links from WhatsApp.
 
+### 1.17 ✅ Alerts ("watches"), 2 Dec 2026
+- **Ask in chat or on WhatsApp**, in English, Hindi, Tamil or Tanglish, for example:
+  - _remind me when I receive payment from Sharma Traders_
+  - _alert me if stock of PVC Pipe drops below 50_
+  - _alert me if Gupta Electricals overdue crosses 5 lakh_
+  - _notify me if bank balance falls below 2 lakh_
+  - _remind me when supplier bills are due in 7 days_
+- **A separate intent** (`assistant.IsWatchRequest`). "send reminders" and "chase" still mean customer payment reminders.
+- **Parsing:** the free rules fill in the alert first; the cheap Claude model (Haiku, structured output) is only a fallback. Party, item and ledger names must match real Tally masters.
+- **Confirmation:** every alert is read back and saved only after the user taps **Create alert**.
+- **Five kinds** (`internal/books/watches.go`), each a read-only check on synced data, so no approval signature is needed:
+  - payment received: an event, counting only receipts that arrive after the alert is set, so edits to old receipts don't trigger it
+  - stock below a level
+  - overdue above an amount
+  - bank or cash balance below an amount
+  - supplier bills due within a number of days
+- **No spam:**
+  - a "once" alert switches off after it fires
+  - an "every time" alert fires again only after its condition clears
+  - a condition that's already true when you create the alert is reported then, and the alert waits for the next time
+- **Checks run after each Tally sync** (`claim_watch_checks()`): each sync is checked once, even with several servers. Delivery is an in-app notification (on the dashboard, with Dismiss) plus WhatsApp, with the template fallback outside the 24-hour window. Alerts are only as fresh as the last sync, and users are told so.
+- **Managing alerts:** *alerts* lists them, *stop alert N* stops one, and Settings has a My alerts card. `GET/POST /api/watches` and `POST /api/watches/{id}/stop` cover the same operations. Limit: 20 active alerts per user.
+- **Roles:** all roles can create alerts on what they can already read. Revisit this when per-role views arrive (§1.8).
+- **Tests:**
+  - `go test ./internal/assistant` (detection and parsing in 4 languages)
+  - `go test ./internal/books` (rules; every kind against real data with `BOOKS_TEST_DB`)
+  - `run-wa-tests.sh` (12 alert checks, including a real receipt firing exactly once)
+  - `node scripts/tests/ui-alerts.mjs` (web app)
+- **Next:** alerts on GST due dates and sales targets; quiet hours; a daily digest instead of instant alerts.
+
 ## 2. Organisation memory (a separate product; pitch doc exists)
 
 ✅ **Done:** schema v0.4 in `internal/db/schema.sql`: `app.mem_*` tables under forced row-level security.
@@ -212,5 +242,6 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
 | Ageing ties to ledgers | `BOOKS_TEST_DB=postgres://…/agentlayer_e2e go test ./internal/books` after `scripts/e2e.sh` |
 | Sync, security, tenant isolation | `scripts/e2e.sh` |
 | Web API + feature parity (61 checks, each on a fresh demo; parity spends a few cents on one Claude bill read) | `scripts/tests/run-web-tests.sh` |
-| WhatsApp, every flow (47 checks; one Claude bill read) | `scripts/tests/run-wa-tests.sh` |
+| WhatsApp, every flow incl. alerts (59 checks; one Claude bill read) | `scripts/tests/run-wa-tests.sh` |
+| Alerts in the web app (fresh demo) | `node scripts/tests/ui-alerts.mjs` |
 | Approval devices: API (15) and real Chrome (10), on a fresh demo | `node scripts/tests/devices-e2e.mjs`, `node scripts/tests/ui-devices.mjs` |

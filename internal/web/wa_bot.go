@@ -81,13 +81,15 @@ var (
 	reSettings  = regexp.MustCompile(`(?i)^(settings|company|companies|switch company|language|அமைப்புகள்|நிறுவனம்|மொழி|सेटिंग्स|कंपनी|भाषा)[.!?]*$`)
 	reLangWord  = regexp.MustCompile(`(?i)^(english|hindi|tamil|हिन्दी|हिंदी|தமிழ்|ஆங்கிலம்|अंग्रेज़ी)$`)
 	reCancel    = regexp.MustCompile(`(?i)^(cancel|stop|ரத்து|रद्द)[.!]*$`)
+	reAlerts    = regexp.MustCompile(`(?i)^(alerts?|my alerts|அலர்ட்|அலர்ட்கள்|என் அலர்ட்கள்|अलर्ट|अलर्ट्स|मेरे अलर्ट)[.!?]*$`)
+	reStopAlert = regexp.MustCompile(`(?i)^(?:stop|cancel|delete|remove)\s+alert\s+(\d{1,2})[.!]*$|^अलर्ट\s*(\d{1,2})\s*बंद|^அலர்ட்\s*(\d{1,2})\s*நிறுத்து`)
 )
 
 // waCommand reports whether text is a bare command word, which shouldn't
 // change the user's language (a Tamil user typing "menu" stays in Tamil).
 func waCommand(t string) bool {
 	t = strings.TrimSpace(t)
-	for _, re := range []*regexp.Regexp{reMenu, reSummary, reReports, reApprovals, reEntries, reCFO, reClose, rePacks, reReminders, reQuotes, reAudit, reSettings, reCancel} {
+	for _, re := range []*regexp.Regexp{reMenu, reSummary, reReports, reApprovals, reEntries, reCFO, reClose, rePacks, reReminders, reQuotes, reAudit, reSettings, reCancel, reAlerts, reStopAlert} {
 		if re.MatchString(t) {
 			return true
 		}
@@ -151,6 +153,12 @@ func (s *Server) waText(ctx context.Context, u *waUser, text string) []waOut {
 		return s.waSettings(u)
 	case reCancel.MatchString(t):
 		return one(u.T("wa.cancelled"))
+	case reAlerts.MatchString(t):
+		return s.waAlerts(ctx, u)
+	case reStopAlert.MatchString(t):
+		m := reStopAlert.FindStringSubmatch(t)
+		n, _ := strconv.Atoi(m[1] + m[2] + m[3])
+		return s.waStopNth(ctx, u, n)
 	case reLangWord.MatchString(t):
 		l := map[string]string{"english": "en", "ஆங்கிலம்": "en", "अंग्रेज़ी": "en", "hindi": "hi", "हिन्दी": "hi", "हिंदी": "hi", "tamil": "ta", "தமிழ்": "ta"}[strings.ToLower(t)]
 		return s.waSetLang(ctx, u, l)
@@ -218,6 +226,13 @@ func (s *Server) waTap(ctx context.Context, u *waUser, id string) []waOut {
 		return one(u.T("wa.order.done"))
 	case "qc":
 		return s.waQuoteCreate(ctx, u, arg)
+	case "wcr":
+		return s.waWatchCreate(ctx, u, arg)
+	case "wstop":
+		if err := s.stopWatch(ctx, u.Sess, arg, "whatsapp"); err != nil {
+			return one(u.T("al.stopfail"))
+		}
+		return one(u.T("al.stopped"))
 	}
 	return s.waMenu(u)
 }
@@ -252,7 +267,7 @@ func (s *Server) waMenu(u *waUser) []waOut {
 }
 
 func (s *Server) waSettings(u *waUser) []waOut {
-	rows := []waRow{{"lang:ta", "தமிழ்", ""}, {"lang:hi", "हिन्दी", ""}, {"lang:en", "English", ""}}
+	rows := []waRow{{"menu:alerts", u.T("wa.m.alerts"), u.T("wa.m.alerts.d")}, {"lang:ta", "தமிழ்", ""}, {"lang:hi", "हिन्दी", ""}, {"lang:en", "English", ""}}
 	for _, c := range u.Companies {
 		if len(rows) == 10 {
 			break
@@ -305,6 +320,17 @@ func (s *Server) waAsk(ctx context.Context, u *waUser, q, lang string) []waOut {
 		return one(u.T("wa.error"))
 	}
 	for _, act := range ans.Actions {
+		if act.Kind == "watch" { // an alert: read it back and save only on "Create alert"
+			var rule books.WatchRule
+			if json.Unmarshal([]byte(act.Value), &rule) != nil {
+				return one(u.T("wa.error"))
+			}
+			pid, err := s.waPend(ctx, u, "watch", rule)
+			if err != nil {
+				return one(u.T("wa.error"))
+			}
+			return []waOut{{Text: ans.Text, Buttons: []waBtn{{"wcr:" + pid, u.T("wa.b.createalert")}, {"dcan:" + pid, u.T("wa.b.cancel")}}}}
+		}
 		if act.Kind == "draft" {
 			if !u.can("owner", "accountant") {
 				return one(u.T("wa.role"))
@@ -1272,4 +1298,76 @@ func (s *Server) waAudit(ctx context.Context, u *waUser) []waOut {
 		return one(u.T("wa.error"))
 	}
 	return one(b.String())
+}
+
+// ---------- alerts ----------
+
+func (s *Server) waWatchCreate(ctx context.Context, u *waUser, pid string) []waOut {
+	var rule books.WatchRule
+	if err := s.waTake(ctx, u, pid, "watch", &rule); err != nil {
+		return one(u.T("wa.expired"))
+	}
+	_, now, err := s.createWatch(ctx, u.Sess, u.Co, rule, u.Lang, "whatsapp")
+	switch {
+	case errors.Is(err, errWatchCap):
+		return one(u.T("al.cap"))
+	case err != nil:
+		return one(u.T("al.invalid", err.Error()))
+	}
+	msg := u.T("al.created")
+	if now != nil {
+		msg += "\n\n" + u.T("al.already", books.INR(now.Value))
+	}
+	return one(msg)
+}
+
+func watchTitle(w books.WatchRule) string {
+	switch w.Kind {
+	case books.WatchPayment:
+		return "💰 " + w.Party
+	case books.WatchStock:
+		return "📦 " + w.Item + " < " + strconv.FormatFloat(w.Qty, 'f', -1, 64)
+	case books.WatchOverdue:
+		if w.Party != "" {
+			return "⏰ " + w.Party
+		}
+		return "⏰ ≥ " + books.INR(w.Amount)
+	case books.WatchBalance:
+		return "🏦 < " + books.INR(w.Amount)
+	case books.WatchBillsDue:
+		return "🧾 " + strconv.Itoa(w.Days) + "d"
+	}
+	return w.Kind
+}
+
+func (s *Server) waAlerts(ctx context.Context, u *waUser) []waOut {
+	ws, err := s.listWatches(ctx, u.Sess, u.Co, u.Lang)
+	if err != nil {
+		return one(u.T("wa.error"))
+	}
+	if len(ws) == 0 {
+		return one(u.T("al.list.none"))
+	}
+	var b strings.Builder
+	b.WriteString(u.T("al.list.title", len(ws)))
+	var rows []waRow
+	for i, w := range ws {
+		fmt.Fprintf(&b, "\n%d. %s", i+1, w.Readback)
+		if i < 10 {
+			rows = append(rows, waRow{"wstop:" + w.ID, fmt.Sprintf("%d. %s", i+1, watchTitle(w.Rule)), w.Readback})
+		}
+	}
+	return []waOut{{Text: b.String() + "\n\n" + u.T("al.list.stophint"), ListLabel: u.T("wa.b.stopalert"), Rows: rows}}
+}
+
+// waStopNth stops the nth alert in the list order shown by "alerts".
+func (s *Server) waStopNth(ctx context.Context, u *waUser, n int) []waOut {
+	ws, err := s.listWatches(ctx, u.Sess, u.Co, u.Lang)
+	if err != nil || n < 1 || n > len(ws) {
+		return one(u.T("al.stopfail"))
+	}
+	if err := s.stopWatch(ctx, u.Sess, ws[n-1].ID, "whatsapp"); err != nil {
+		return one(u.T("al.stopfail"))
+	}
+	return one(u.T("al.stopped") + "\n" + ws[n-1].Readback)
 }

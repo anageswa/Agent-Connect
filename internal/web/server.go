@@ -135,6 +135,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerParity(mux, api)
 	s.registerSecurity(mux, api)
 	s.registerWhatsApp(mux, api)
+	s.registerWatches(api)
 	mux.HandleFunc("POST /mcp", s.handleMCP) // own auth: API token, not the session cookie
 	mux.HandleFunc("GET /mcp", s.handleMCP)  // answers 405: no SSE stream
 	return securityHeaders(mux)

@@ -13,7 +13,7 @@ var reVerb = regexp.MustCompile(`%[-+# 0]*[0-9]*(\.[0-9]+)?[a-zA-Z%]`)
 
 // Every language must keep the same placeholders in the same order.
 func TestWhatsAppPlaceholders(t *testing.T) {
-	for k, v := range waCat {
+	for k, v := range mergedWA() {
 		want := strings.Join(reVerb.FindAllString(v[0], -1), " ")
 		for i, s := range v {
 			if s == "" {
@@ -28,9 +28,9 @@ func TestWhatsAppPlaceholders(t *testing.T) {
 
 // WhatsApp rejects buttons over 20 characters and list rows over 24 / 72.
 func TestWhatsAppLengths(t *testing.T) {
-	buttons := map[string]bool{"wa.menu.button": true, "wa.m.approvals": true, "wa.m.reports": true, "wa.m.settings": true,
+	buttons := map[string]bool{"wa.b.createalert": true, "wa.b.stopalert": true, "wa.menu.button": true, "wa.m.approvals": true, "wa.m.reports": true, "wa.m.settings": true,
 		"wa.m.packs": true, "wa.stmt.pick": true, "wa.stmt.missing": true, "wa.q.order": true}
-	for k, v := range waCat {
+	for k, v := range mergedWA() {
 		limit := 0
 		switch {
 		case strings.HasPrefix(k, "wa.b.") || buttons[k]:
@@ -52,7 +52,7 @@ func TestWhatsAppLengths(t *testing.T) {
 // Every key the WhatsApp code asks for must exist.
 func TestWhatsAppKeysExist(t *testing.T) {
 	files, _ := filepath.Glob("../web/*.go")
-	re := regexp.MustCompile(`"((?:wa|st)\.[a-z0-9._]*[a-z0-9])"`)
+	re := regexp.MustCompile(`"((?:wa|st|al)\.[a-z0-9._]*[a-z0-9])"`)
 	dyn := map[string][]string{
 		"wa.r.": {"pnl", "bs", "tb", "cf", "gst", "stock", "recv", "pay", "exp", "day"},
 		"wa.p.": {"mis", "dunning", "close"},
@@ -78,4 +78,15 @@ func TestWhatsAppKeysExist(t *testing.T) {
 			}
 		}
 	}
+}
+
+func mergedWA() map[string][3]string {
+	m := map[string][3]string{}
+	for k, v := range waCat {
+		m[k] = v
+	}
+	for k, v := range alCat {
+		m[k] = v
+	}
+	return m
 }

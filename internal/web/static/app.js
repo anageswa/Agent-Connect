@@ -287,8 +287,20 @@ function shell(content) {
 }
 
 // ---------- dashboard ----------
+async function alertsBanner() {
+  let notes = [];
+  try { notes = await api("/api/notifications?" + q({ company: S.company })); } catch { return null; }
+  if (!notes.length) return null;
+  const card = el("div", { class: "card alerts-card", role: "status" },
+    el("h2", {}, icon("reminders"), el("span", { class: "grow" }, "Alerts"),
+      el("button", { class: "btn sm", onclick: async () => { await api("/api/notifications/read", { method: "POST", body: { ids: notes.map((n) => n.id) } }).catch(() => {}); card.remove(); } }, "Dismiss")),
+    ...notes.map((n) => el("div", { class: "alert-item no-tr" }, el("div", { class: "alert-body" }, n.body), el("div", { class: "small muted" }, ago(n.created_at)))));
+  return card;
+}
+
 async function dashboardView() {
-  const d = S.dashboard = await api("/api/dashboard?" + q({ company: S.company }));
+  const [d, banner] = await Promise.all([api("/api/dashboard?" + q({ company: S.company })), alertsBanner()]);
+  S.dashboard = d;
   const p = d.position, pnl = d.pnl;
   const kpi = (label, value, sub) => el("div", { class: "card kpi" }, el("div", { class: "label" }, label), el("div", { class: "value" }, value), el("div", { class: "sub" }, sub));
   const series = [{ key: "sales", label: "Sales", color: "--series-1" }, { key: "purchases", label: "Purchases", color: "--series-2" }];
@@ -300,6 +312,7 @@ async function dashboardView() {
       kpi("Customers owe you", inr(p.receivables), d.ageing.buckets[3] > 0 ? inr(d.ageing.buckets[3]) + " over 90 days" : "none over 90 days"),
       kpi("You owe suppliers", inr(p.payables), "as of today"),
       kpi("Sales (FY to date)", inr(pnl.sales), "Net profit " + inr(pnl.net_profit) + " · " + pnl.net_margin_pct + "%")),
+    banner,
     el("div", { class: "grid two" },
       chartCard("Sales vs purchases by month", () => groupedBars(d.monthly, series),
         () => table(["Month", "Sales", "Purchases", "Expenses"], d.monthly.map((m) => [m.month, inr(m.sales), inr(m.purchases), inr(m.expenses)]), [0, 1, 1, 1]), legend),
@@ -343,7 +356,14 @@ function answerView(a) {
   if (a.notice === "budget") kids.push(el("div", { class: "note warn" }, "This month's AI analysis limit is reached; standard answers still work."));
   kids.push(el("div", { class: "text" }, richText(a.text)));
   if (a.table && a.table.rows.length) kids.push(el("div", { class: "card", }, table(a.table.columns, a.table.rows, a.table.numeric)));
-  if (a.actions) kids.push(el("div", { class: "row" }, a.actions.map((x) => el("button", { class: "btn sm", onclick: () => {
+  if (a.actions) kids.push(el("div", { class: "row" }, a.actions.map((x) => el("button", { class: x.kind === "watch" ? "btn sm primary" : "btn sm", onclick: async (e) => {
+    if (x.kind === "watch") { // alerts are saved only when the user confirms the read-back
+      try {
+        const r = await api("/api/watches", { method: "POST", body: { company: S.company, rule: JSON.parse(x.value), lang: lang() } });
+        e.target.replaceWith(el("span", { class: "note good" }, r.already_now ? "Alert saved. It's already true right now; you'll be told the next time it happens." : "Alert saved. You'll be told here and on WhatsApp."));
+      } catch (err) { alertModal(err.message); }
+      return;
+    }
     if (x.kind === "draft") { S.draftText = x.value; location.hash = "#/entries"; } else location.hash = "#/" + x.value; } }, x.label))));
   const meta = el("div", { class: "meta" });
   const [label, cls] = TIER[a.tier] || ["", ""];
@@ -897,7 +917,17 @@ async function packsView() {
 // ---------- settings ----------
 async function settingsView() {
   const d = await api("/api/security");
-  const mfa = el("div", {}), wa = el("div", {}), toks = el("div", {}), devs = el("div", {});
+  const mfa = el("div", {}), wa = el("div", {}), toks = el("div", {}), devs = el("div", {}), alerts = el("div", {});
+  async function drawAlerts() {
+    try {
+      const ws = await api("/api/watches?" + q({ company: S.company }));
+      alerts.replaceChildren(el("p", { class: "small muted" }, "Alerts are checked after every Tally sync. Create one by asking, e.g. “remind me when I receive payment from Sharma Traders”."),
+        ...(ws.length ? ws.map((w) => el("div", { class: "row alert-row" }, el("span", { class: "grow no-tr" }, w.readback),
+          w.fired_count ? el("span", { class: "small muted" }, "fired " + w.fired_count + "×") : null,
+          el("button", { class: "btn sm danger", onclick: async () => { await api(`/api/watches/${w.id}/stop`, { method: "POST" }).catch((e) => alertModal(e.message)); drawAlerts(); } }, "Stop")))
+          : [el("p", { class: "muted" }, "No alerts yet.")]));
+    } catch (e) { alerts.replaceChildren(el("p", { class: "note bad" }, e.message)); }
+  }
   async function drawDevices() {
     if (S.me.role !== "owner") return;
     try {
@@ -956,10 +986,11 @@ async function settingsView() {
       d.tokens.length ? table(["Name", "Expires", "Last used", ""], d.tokens.map((t) => [t.Name, new Date(t.Expires).toLocaleDateString("en-IN"), t.LastUsed ? ago(t.LastUsed) : "never",
         el("button", { class: "btn sm danger", onclick: async () => { await api(`/api/tokens/${t.ID}/revoke`, { method: "POST" }); d.tokens = d.tokens.filter((x) => x.ID !== t.ID); drawTokens(); } }, "Revoke")])) : "");
   }
-  drawMFA(d.mfa_enabled); drawWA(); drawTokens(); drawDevices();
+  drawMFA(d.mfa_enabled); drawWA(); drawTokens(); drawDevices(); drawAlerts();
   return el("div", { class: "grid" },
     el("div", { class: "card" }, el("h2", {}, "Two-step login"), mfa),
     el("div", { class: "card" }, el("h2", {}, "WhatsApp"), wa),
+    el("div", { class: "card" }, el("h2", {}, "My alerts"), alerts),
     S.me.role === "owner" ? el("div", { class: "card" }, el("h2", {}, "Approval devices"), devs) : null,
     S.me.role !== "viewer" ? el("div", { class: "card" }, el("h2", {}, "Claude & ChatGPT connector (MCP)"), el("p", { class: "small muted" }, "Let your own Claude or ChatGPT read this company's reports. Read-only, one company per token, expires in 30 days."), toks) : null);
 }

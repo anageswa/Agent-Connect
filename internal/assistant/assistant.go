@@ -93,6 +93,15 @@ func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
 	}
 	ctx, tr := telemetry.Start(ctx, "ask", r.TenantID, r.UserID, "", q)
 	defer tr.End("none", 0, nil) // no-op when record() already closed it
+	// Alerts ("remind me when …") are their own intent, never cached: the
+	// answer is a read-back with a "Create alert" action, saved only on confirm.
+	if IsWatchRequest(q) {
+		cost := &Cost{}
+		ans := a.watchAnswer(ctx, r, q, cost)
+		ans.Cost, ans.LatencyMS = cost, time.Since(start).Milliseconds()
+		a.record(ctx, r, ans.Tier, cost)
+		return ans, nil
+	}
 	var version string
 	if err := a.DB(ctx, func(tx pgx.Tx) error {
 		var err error

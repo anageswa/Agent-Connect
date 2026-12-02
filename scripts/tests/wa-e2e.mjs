@@ -147,6 +147,42 @@ const sig = Buffer.from(await crypto.webcrypto.subtle.sign({ name: "ECDSA", hash
 const posted = await waitFor(PRIYA, (m) => /✅ Posted in Tally|Tally में दर्ज|Tally-இல் பதிவானது/.test(textOf(m)) && /9,900/.test(textOf(m)), 60000);
 posted ? ok("accountant told it was posted in Tally") : bad("posted notice");
 
+console.log("== alerts (watches)");
+r = await say(RAHUL, "remind me when I receive payment from Khan Hardware");
+const wcr = findId(r, "wcr:");
+wcr && /Khan Hardware/.test(joined(r)) && /Once only/.test(joined(r)) ? ok("alert read back for confirmation: " + textOf(r[0]).split("\n")[0]) : bad("alert readback " + joined(r));
+r = await say(RAHUL, "send payment reminders");
+!findId(r, "wcr:") ? ok("'send payment reminders' stays a dunning request, not an alert") : bad("dunning misrouted " + joined(r));
+r = await tap(PRIYA, wcr);
+/expired/.test(joined(r)) ? ok("someone else's Create alert button doesn't work") : bad("foreign wcr " + joined(r));
+r = await tap(RAHUL, wcr);
+/Alert saved/.test(joined(r)) ? ok("alert saved after confirming") : bad("alert save " + joined(r));
+r = await say(RAHUL, "alert me if bank balance falls below 10 crore");
+r = await tap(RAHUL, findId(r, "wcr:"));
+/already true right now/.test(joined(r)) ? ok("condition already true is reported, and the alert waits for the next time") : bad("already-true " + joined(r));
+r = await say(RAHUL, "alerts");
+/Your alerts\* \(2\)/.test(joined(r)) && r.flatMap(idsOf).filter((i) => i.startsWith("wstop:")).length === 2 ? ok("alerts list with Stop choices") : bad("alerts list " + joined(r));
+// a real receipt: drafted, approved with the device key, posted by the connector, synced back
+r = await say(PRIYA, "Received 7,700 from Khan Hardware into HDFC");
+await tap(PRIYA, findId(r, "dsub:"));
+const rc = (await owner(`/api/drafts?company=${co}`)).body.find((d) => d.status === "pending" && d.voucher.entries.some((e) => Math.abs(e.amount) === 7700));
+const rpl = (await owner(`/api/drafts/${rc.id}/payload`, { body: { spki } })).body.payload;
+const rsig = Buffer.from(await crypto.webcrypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kp.privateKey, new TextEncoder().encode(rpl))).toString("base64");
+await owner(`/api/drafts/${rc.id}/approve`, { body: { signature: rsig } });
+const fired = await waitFor(RAHUL, (m) => /🔔/.test(textOf(m)) && /Khan Hardware/.test(textOf(m)), 90000);
+fired && /7,700/.test(textOf(fired)) ? ok("payment alert fired after the sync: " + textOf(fired).split("\n")[0]) : bad("alert didn't fire " + JSON.stringify(fired && fired.body));
+const notes = (await owner(`/api/notifications?company=${co}`)).body;
+notes.some((n) => /Khan Hardware/.test(n.body)) ? ok("in-app notification stored too") : bad("in-app note " + JSON.stringify(notes));
+await sleep(45000); // at least two more sync + check cycles
+const firedCount = out().filter((m) => m.body.to === RAHUL && /🔔/.test(textOf(m)) && /Khan Hardware/.test(textOf(m))).length;
+firedCount === 1 ? ok("fired once only (no repeat on later syncs)") : bad("fired " + firedCount + " times");
+r = await say(RAHUL, "alerts");
+/\(1\)/.test(joined(r)) && !/Khan Hardware/.test(joined(r)) ? ok("the once-only alert switched itself off") : bad("after fire " + joined(r));
+r = await say(RAHUL, "stop alert 1");
+/Alert stopped/.test(joined(r)) ? ok("stop alert 1") : bad("stop " + joined(r));
+r = await say(RAHUL, "alerts");
+/no alerts/.test(joined(r)) ? ok("no alerts left") : bad("alerts empty " + joined(r));
+
 console.log("== quotes → sales order");
 const items = (await owner(`/api/items?company=${co}`)).body;
 const item = (items[0] && (items[0].name || items[0].item)) || "";
