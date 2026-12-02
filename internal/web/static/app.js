@@ -191,6 +191,22 @@ function chartCard(title, chartFn, tableFn, legend) {
 }
 
 // ---------- login ----------
+// Install bar: one-tap install where the browser offers it (Android/desktop
+// Chromium), Share-sheet guidance on iOS where no install API exists. Hidden
+// once installed (standalone) or dismissed.
+function isStandalone() { return matchMedia("(display-mode: standalone)").matches || navigator.standalone === true; }
+function isIOS() { return /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1); }
+function installBar() {
+  if (isStandalone() || store.get("install-dismissed")) return null;
+  const x = el("button", { class: "btn sm", "aria-label": "Dismiss", onclick: () => { store.set("install-dismissed", "1"); render(); } }, "×");
+  if (S.install) return el("div", { class: "install-bar" }, icon("upload"),
+    el("span", { class: "grow" }, "Get AgentLayer on your home screen."),
+    el("button", { class: "btn primary sm", onclick: async () => { const pr = S.install; S.install = null; await pr.prompt(); render(); } }, "Install app"), x);
+  if (isIOS()) return el("div", { class: "install-bar" }, icon("upload"),
+    el("span", { class: "grow" }, "To install: tap Share, then Add to Home Screen."), x);
+  return null;
+}
+
 function loginView() {
   const err = el("div", { class: "note bad", hidden: true });
   const email = el("input", { type: "email", inputmode: "email", autocapitalize: "off", spellcheck: "false", placeholder: "Email", autocomplete: "username", required: true });
@@ -228,7 +244,9 @@ function loginView() {
       el("p", { class: "muted lead" }, "Sign in to your company's books."),
       el("form", { onsubmit: submit }, email, pw, err, el("button", { class: "btn primary", type: "submit" }, "Sign in")),
       el("div", { class: "demo muted" }, "Demo accounts: ", demo("rahul@acme.test", "demo-owner-pass"), demo("priya@acme.test", "demo-accountant-pass"),
-        el("div", {}, "Rahul is the owner (approves entries); Priya is the accountant (drafts them).")))));
+        el("div", {}, "Rahul is the owner (approves entries); Priya is the accountant (drafts them)."),
+        el("div", {}, "Demo data — resets nightly.")),
+      installBar())));
 }
 
 // ---------- shell ----------
@@ -282,6 +300,7 @@ function shell(content) {
     el("main", { class: "main" },
       el("div", { class: "topbar" }, el("h1", {}, PAGES.find(([k]) => k === S.page)[1]), langSelect(), sel,
         co ? el("span", { class: "sync" }, el("i", { class: "dot", "aria-hidden": "true" }), "Synced from Tally " + ago(S.dashboard ? S.dashboard.last_sync : co.last_sync)) : null),
+      installBar(),
       content),
     tabbar);
 }
@@ -1044,8 +1063,10 @@ function swipeToClose(sheet, close) {
 }
 
 // Native-app conveniences: install prompt, fresh data on return, keyboard shortcuts on laptops.
-addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); S.install = e; });
-addEventListener("appinstalled", () => { S.install = null; });
+addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); S.install = e;
+  const a = document.activeElement; // never wipe a half-typed sign-in
+  if (!a || !/^(INPUT|TEXTAREA)$/.test(a.tagName) || !a.value) render(); });
+addEventListener("appinstalled", () => { S.install = null; render(); });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible" || !S.me || !S.renderedAt || S.page === "ask") return;
   if (Date.now() - S.renderedAt > 60000) { S.dashboard = null; render(); } // back after a while: show today's numbers
