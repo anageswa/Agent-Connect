@@ -1,14 +1,15 @@
 // Records a narrated walk-through of every feature, in dark mode, for one form factor and one
 // language, against a freshly started demo (scripts/demo.sh). Frames come from Chrome's screencast
 // at full device resolution; scripts/demo-videos.sh turns them into an MP4.
-// Usage: node scripts/demo-video.mjs <frames-dir> <phone|tablet|laptop> <en|ta>
+// Usage: node scripts/demo-video.mjs <frames-dir> <phone|tablet|laptop> <en|ta> [spoken-question.wav]
+// The optional clip is played through Chrome's fake microphone for the voice scene (needs WEB_STT_URL).
 import { createRequire } from "module";
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_CORE || "/opt/homebrew/lib/node_modules/rea-agents/node_modules/playwright-core");
-const [OUT, DEV = "phone", LANG = "en"] = process.argv.slice(2);
-const B = "http://127.0.0.1:8080", FIX = new URL("./tests/fixtures/", import.meta.url).pathname;
+const [OUT, DEV = "phone", LANG = "en", CLIP] = process.argv.slice(2);
+const B = "http://127.0.0.1:8080", FIX = new URL("./tests/fixtures/", import.meta.url).pathname, SAMPLES = new URL("../demo/samples/", import.meta.url).pathname;
 const DEVICES = {
   phone: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, label: ["Phone", "கைபேசி"] },
   tablet: { viewport: { width: 820, height: 1180 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, label: ["Tablet", "டேப்லெட்"] },
@@ -17,7 +18,8 @@ const DEVICES = {
 const D = DEVICES[DEV], TA = LANG === "ta", L = (en, ta) => (TA ? ta : en);
 mkdirSync(OUT, { recursive: true });
 
-const browser = await chromium.launch({ executablePath: process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true });
+const browser = await chromium.launch({ executablePath: process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true,
+  args: CLIP ? ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-audio-capture=${CLIP}%noloop`] : [] });
 const setup = (lang) => { // runs in the page: gets its value as an argument, not a closure
   try { for (const k of ["ui-lang", "lang", "rem-lang"]) localStorage.setItem(k, lang); localStorage.setItem("theme", "dark"); } catch {}
 };
@@ -36,7 +38,7 @@ const setup = (lang) => { // runs in the page: gets its value as an argument, no
 
 const { label: _l, ...DCTX } = D;
 // bypassCSP: the app's strict CSP would block the injected caption styles (recording only).
-const ctx = await browser.newContext({ ...DCTX, bypassCSP: true, colorScheme: "dark", locale: TA ? "ta-IN" : "en-IN", timezoneId: "Asia/Kolkata" });
+const ctx = await browser.newContext({ ...DCTX, bypassCSP: true, colorScheme: "dark", locale: TA ? "ta-IN" : "en-IN", timezoneId: "Asia/Kolkata", permissions: CLIP ? ["microphone"] : [] });
 await ctx.addInitScript(setup, LANG);
 // Caption bar, title cards and a tap/cursor marker drawn into the page (pointer-events: none).
 await ctx.addInitScript(({ phone, laptop }) => {
@@ -114,7 +116,7 @@ async function go(page) {
   await p.evaluate(() => scrollTo(0, 0)); await wait(900);
 }
 async function closeDialogs() { for (const b of await p.locator(".modal-bg").all()) await b.click({ position: { x: 5, y: 5 } }).catch(() => {}); }
-async function step(name, fn) { try { await fn(); await closeDialogs(); } catch (e) { await closeDialogs(); problems.push(`${name}: ${e.message.split("\n")[0]}`); await p.keyboard.press("Escape").catch(() => {}); await cap("", "", 0); } }
+async function step(name, fn) { try { await fn(); await closeDialogs(); } catch (e) { await p.screenshot({ path: join(OUT, `fail-${name}.png`) }).catch(() => {}); await closeDialogs(); problems.push(`${name}: ${e.message.split("\n")[0]}`); await p.keyboard.press("Escape").catch(() => {}); await cap("", "", 0); } }
 
 await p.goto(B + "/"); await p.waitForSelector("input[type=email]");
 await cdp.send("Page.startScreencast", { format: "jpeg", quality: 88, maxWidth: W, maxHeight: H, everyNthFrame: 1 });
@@ -141,18 +143,45 @@ await step("dashboard", async () => {
   await scrollBy(DEV === "phone" ? 900 : 500); await wait(2000);
 });
 
-await step("ask-instant", async () => {
+await step("ask-home", async () => {
   await go("ask");
-  await cap("Ask in English, Hindi or Tamil. Standard questions are answered instantly from your books.", "தமிழ், ஆங்கிலம், இந்தியில் கேளுங்கள். வழக்கமான கேள்விகளுக்கு உங்கள் கணக்கிலிருந்து உடனடி பதில்.", 2400);
-  await tap(p.locator(".suggest .chip").nth(0));
-  await p.waitForSelector(".msg.bot:not(.thinking)", { timeout: 60000 }); await wait(2600);
-  await scrollBy(400); await wait(1200);
+  await p.waitForSelector(".brief:not(.skeleton)", { timeout: 20000 }).catch(() => {});
+  await cap("Ask opens on today: what needs your attention, found in your books", "இன்று கவனிக்க வேண்டியவை — உங்கள் கணக்குகளிலிருந்து கண்டறியப்பட்டவை", 3200);
+  await cap("A bounced cheque, a bill paid twice, a supplier's price rise — before you ask", "திரும்பிய காசோலை, இருமுறை செலுத்திய பில், சப்ளையர் விலை ஏற்றம் — நீங்கள் கேட்கும் முன்பே");
+  await scrollBy(DEV === "phone" ? 900 : 300); await wait(2200);
+  await scrollBy(DEV === "phone" ? 900 : 400); await wait(1600);
+});
+
+await step("ask-card", async () => {
+  await cap("Answers are short cards: the figure first, then up to three reasons", "பதில்கள் சுருக்கமான அட்டைகள்: முதலில் எண், பிறகு மூன்று காரணங்கள் வரை");
+  await tap(p.locator(".starter-group").first().locator(".chip").nth(1));
+  await p.waitForSelector(".msg.bot:not(.thinking) .ans-head", { timeout: 60000 }); await wait(2600);
+  const row = p.locator(".msg.bot").last().locator(".ans-table tr.linked").nth(1);
+  if (await row.count()) {
+    await cap("Tap a name to see the entries behind the figure", "எண்ணுக்குப் பின்னால் உள்ள பதிவுகளைப் பார்க்கப் பெயரைத் தட்டுங்கள்");
+    await tap(row); await p.waitForSelector(".sheet-modal .tbl", { timeout: 15000 }).catch(() => {}); await wait(3000);
+    await closeDialogs(); await wait(600);
+  }
+  await cap("Follow-up questions are one tap away", "அடுத்த கேள்விகள் ஒரே தட்டலில்");
+  const fu = p.locator(".msg.bot").last().locator(".suggest.follow .chip").first();
+  await fu.scrollIntoViewIfNeeded(); await wait(800); await tap(fu);
+  await p.waitForFunction(() => !document.querySelector(".msg.bot.thinking"), null, { timeout: 60000 }); await wait(2800);
+});
+
+await step("voice", async () => {
+  if (!CLIP || !(await p.locator(".composer .btn.mic").count())) return;
+  await cap("Or just speak — in Tamil, Hindi or English. Speech is turned into text on your own server.", "அல்லது பேசுங்கள் — தமிழ், இந்தி, ஆங்கிலம். பேச்சு உங்கள் சொந்த சர்வரில் எழுத்தாகிறது.", 1200);
+  await tap(".composer .btn.mic"); await wait(5200); await tap(".composer .btn.mic.on");
+  await p.waitForFunction(() => document.querySelector(".composer input").value.trim().length > 0, null, { timeout: 60000 }); await wait(1400);
+  await cap("You check the text, then send it", "எழுத்தைச் சரிபார்த்து, பிறகு அனுப்புங்கள்", 1400);
+  await tap(".composer .ask-send");
+  await p.waitForFunction(() => !document.querySelector(".msg.bot.thinking"), null, { timeout: 60000 }); await wait(3200);
 });
 
 await step("ask-ai", async () => {
   await cap("Open questions get AI analysis, and every figure is checked against your books", "ஆழமான கேள்விகளுக்கு AI பகுப்பாய்வு — ஒவ்வொரு எண்ணும் உங்கள் கணக்குடன் சரிபார்க்கப்படும்");
   const k = await p.locator(".msg.bot:not(.thinking)").count();
-  await type(".composer input", L("Why did profit change between September and October, and what should I watch?", "செப்டம்பர், அக்டோபர் இடையே லாபம் ஏன் மாறியது? எதைக் கவனிக்க வேண்டும்?"), 28);
+  await type(".composer input", L("Why did profit change between September and October?", "செப்டம்பர், அக்டோபர் இடையே லாபம் ஏன் மாறியது?"), 28);
   await p.press(".composer input", "Enter");
   await p.waitForFunction((x) => document.querySelectorAll(".msg.bot:not(.thinking)").length > x, k, { timeout: 120000 }); await wait(2500);
   await scrollBy(500); await wait(2200); await scrollBy(500); await wait(1800);
@@ -196,11 +225,14 @@ await step("bills", async () => {
   const file = p.locator('input[type=file][accept^="image"]');
   if (!(await file.count())) return;
   await file.scrollIntoViewIfNeeded().catch(() => {}); await p.evaluate(() => document.querySelector('input[type=file][accept^="image"]').closest(".card").scrollIntoView({ block: "start" })); await wait(600);
-  await cap("Upload supplier bills. AI reads them and the GST maths is double-checked.", "சப்ளையர் பில்களைப் பதிவேற்றுங்கள். AI படிக்கும்; GST கணக்கு இருமுறை சரிபார்க்கப்படும்.", 1500);
-  await file.setInputFiles(join(FIX, "bill-ganesh.png")); await wait(700);
+  await cap("Upload supplier bills, even phone photos. AI reads them; the maths is checked line by line.", "சப்ளையர் பில்களைப் பதிவேற்றுங்கள் — போன் புகைப்படமும் சரி. AI படிக்கும்; ஒவ்வொரு வரியும் சரிபார்க்கப்படும்.", 1500);
+  await file.setInputFiles([join(SAMPLES, "02-lakshmi-chemicals-overcharged.png"), join(SAMPLES, "03-ganesh-packaging-photo.jpg")]); await wait(700);
   await btn("Read bills");
   await p.waitForFunction(() => [...document.querySelectorAll(".card")].some((c) => c.querySelector(".tbl") && /Ganesh|GST/i.test(c.textContent)), null, { timeout: 90000 }).catch(() => {});
-  await wait(1500); await scrollBy(400); await wait(2600);
+  await p.waitForSelector(".note.warn", { timeout: 60000 }).catch(() => {});
+  await p.locator(".note.warn").first().scrollIntoViewIfNeeded().catch(() => {});
+  await cap("An overcharge is caught before you pay: ₹2,360 with GST", "பணம் கொடுக்கும் முன்பே அதிகக் கட்டணம் கண்டுபிடிக்கப்படுகிறது: GST உடன் ₹2,360", 3600);
+  await scrollBy(500); await wait(2400);
 });
 
 await step("reports", async () => {
@@ -229,9 +261,11 @@ await step("cfo", async () => {
 
 await step("bankrec", async () => {
   await go("bankrec");
-  await cap("Bank reconciliation: upload the statement, and missing entries are found and drafted", "வங்கி ஒத்திசைவு: அறிக்கையைப் பதிவேற்றினால் விடுபட்ட பதிவுகள் கண்டுபிடிக்கப்பட்டு வரைவாகும்", 1600);
-  await p.locator('input[type=file][accept^=".csv"]').setInputFiles(join(FIX, "statement.csv")); await wait(700);
-  await btn("Reconcile"); await wait(2600); await scrollBy(500); await wait(2400);
+  await cap("Bank reconciliation: upload the statement; most lines match on their own", "வங்கி ஒத்திசைவு: அறிக்கையைப் பதிவேற்றுங்கள்; பெரும்பாலான வரிகள் தானாகப் பொருந்தும்", 1600);
+  await p.locator('input[type=file][accept^=".csv"]').setInputFiles(join(SAMPLES, "08-hdfc-statement.csv")); await wait(700);
+  await btn("Reconcile"); await p.waitForSelector(".rec-what", { timeout: 20000 }).catch(() => {}); await wait(2200);
+  await cap("The rest is explained: a bounced cheque, a payment made twice, money from an unknown sender", "மீதி விளக்கப்படுகிறது: திரும்பிய காசோலை, இருமுறை செலுத்தியது, தெரியாத அனுப்புநர் பணம்");
+  await p.locator(".rec-what").first().scrollIntoViewIfNeeded(); await wait(3000); await scrollBy(DEV === "phone" ? 900 : 450); await wait(3000);
 });
 
 await step("quotes", async () => {

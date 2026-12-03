@@ -93,6 +93,7 @@ func (s *Server) handleBills(w http.ResponseWriter, r *http.Request, sess Sessio
 		if !st.ShowCost {
 			pv.Cost = nil
 		}
+		s.pendingDuplicate(r.Context(), sess, co, &pv, out)
 		out = append(out, pv)
 	}
 	_ = s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
@@ -722,4 +723,28 @@ func (s *Server) reconcile(ctx context.Context, sess Session, co, bank string, l
 			"matched": len(rec.Matched), "unmatched": len(rec.OnlyInStatement), "channel": channel})
 	})
 	return rec, err
+}
+
+// pendingDuplicate refuses a bill that is already waiting for approval (or was
+// read earlier in the same upload): the check against Tally alone would miss it
+// until the first copy is posted.
+func (s *Server) pendingDuplicate(ctx context.Context, sess Session, co string, pv *assistant.BillPreview, earlier []assistant.BillPreview) {
+	v := pv.Voucher
+	if v.Reference == "" || v.Party == "" || len(pv.Errors) > 0 {
+		return
+	}
+	for _, e := range earlier {
+		if e.Voucher.Reference == v.Reference && e.Voucher.Party == v.Party {
+			pv.Errors = append(pv.Errors, fmt.Sprintf("Invoice %s from %s is in this upload twice (%s).", v.Reference, v.Party, e.File))
+			return
+		}
+	}
+	var when time.Time
+	err := s.scoped(ctx, sess.TenantID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT created_at FROM app.drafts WHERE company_guid = $1 AND status = 'pending'
+			AND voucher->>'party' = $2 AND voucher->>'reference' = $3 ORDER BY created_at LIMIT 1`, co, v.Party, v.Reference).Scan(&when)
+	})
+	if err == nil {
+		pv.Errors = append(pv.Errors, fmt.Sprintf("Invoice %s from %s is already waiting for approval (drafted %s).", v.Reference, v.Party, when.In(time.FixedZone("IST", 5*3600+1800)).Format("2 Jan, 3:04 pm")))
+	}
 }

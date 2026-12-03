@@ -86,3 +86,14 @@ func TestUnknownPartyMessage(t *testing.T) {
 		t.Errorf("message: %s", m)
 	}
 }
+
+func TestLineMismatchSaysHowMuch(t *testing.T) {
+	got := lineMismatch("Industrial Adhesive 5L", 40, 980, 41200, 0.18)
+	want := `Overcharged on "Industrial Adhesive 5L": 40 × ₹980 is ₹39,200, but the bill says ₹41,200. That's ₹2,000 more (₹2,360 with GST). Ask the supplier for a credit note before paying.`
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	if got := lineMismatch("Box", 10, 50, 450, 0.18); got != `Check "Box": 10 × ₹50 is ₹500, but the bill says ₹450.` {
+		t.Error(got)
+	}
+}

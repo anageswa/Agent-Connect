@@ -207,6 +207,55 @@ Zoho Books, Busy, Marg, Zoho CRM, HubSpot. Every connector follows the edge patt
 - Tests: `go test ./internal/assistant ./internal/books`, `scripts/tests/ui-drafting.mjs` (24 checks), and `ui-layouts.mjs`, which now covers every screen, the report ledger tab and oversized icons.
 - Demo videos: `scripts/demo-videos.sh [out-dir] [devices] [langs]` records the dark-mode feature walk-through per form factor and language (`scripts/demo-video.mjs`).
 
+### 1.21 ✅ Ask redesigned for owners; voice; problems found before they're asked about (3 Dec 2026)
+Plan and research: `docs/DEMO-ASK-PLAN.md`. Voice and DigitalOcean hosting: `docs/VOICE.md`.
+
+**Ask**
+- **Opens on "Today".** Briefing cards come from `GET /api/briefing`, with no AI cost. They cover:
+  - bounced cheques and possible duplicate payments
+  - the 13-week cash low point and who to call first
+  - expense spikes and supplier price rises
+  - supplier bills over 45 days (MSME, s.43B(h)) and cash payments over ₹10,000 (s.40A(3))
+  - dead stock, and entries waiting for the owner's approval
+
+  Starter questions are grouped by worry (money in, money out, can I afford it, profit, stock & tax).
+- **Answers are cards.** Each has:
+  - a headline with the figure, a status colour, and at most 3 points
+  - an optional chart, and a table whose rows open the ledger's entries
+  - "Explain more", actions, Share (WhatsApp or the system share sheet), and follow-up chips
+
+  The AI writes in this shape by prompt, and `parseAgentAnswer` enforces it: an overlong headline or extra points move to Details. Rule answers are split the same way (`cardify`). Cost, tokens and latency moved inside "Where these numbers come from".
+- **New instant questions.** These are rules over the books (`internal/books/insights.go`), answered before the AI tier:
+  - what needs my attention, who should I call
+  - did I pay anyone twice, is any supplier charging more, who is paying slower
+  - MSME 45-day bills, cash over ₹10,000, dead stock, can I pay salaries and GST
+- **Per-party dues.** "How much does X owe?" gives X's open bills.
+- **Spoken party names.** Names in Tamil or Devanagari script ("சர்மா Traders", "शर्मा ट्रेडर्स") are matched to ledgers by `books.MatchLedgerSpoken`: transliteration plus a consonant skeleton.
+
+**Voice**
+- A mic button in Ask and in Draft an entry. The text lands in the box to be checked; nothing is sent from speech.
+- Self-hosted speech (`WEB_STT_URL`, OpenAI-compatible, e.g. Speaches + faster-whisper) is sent the ledger names as a hint. Otherwise the browser's own recognition is used (`WEB_VOICE_BROWSER=0` turns it off).
+- `POST /api/voice/transcribe` sniffs the audio type, caps the size and rate-limits. Audio isn't stored.
+
+**Bank reco**
+- Statement lines not in Tally are classified, so they aren't drafted blindly:
+  - a bounced cheque pair (nothing to post) or a reversal (if the receipt is in Tally)
+  - a possible duplicate payment (with a refund-request message)
+  - bank charges, and money from an unknown sender
+
+**Bills**
+- An overcharge names the amount ("₹2,000 more, ₹2,360 with GST; ask for a credit note").
+- A bill already waiting for approval, or twice in one upload, is refused.
+- The purchase head ("Booked to") can be changed before submitting.
+
+**Demo data and samples**
+- The seed plants stories relative to today: Iyer & Sons slowing and bouncing a cheque, a duplicate Ganesh payment, Lakshmi's 8% price rise, electricity up after a new furnace, cash payments over ₹10,000, an Om Logistics freight bill 52 days unpaid, and Gupta Electricals as the dominant customer.
+- Suppliers are paid oldest bill first.
+- New ledgers: Freight Inward, Bank Charges, Repairs & Maintenance, Suspense A/c. The mock Tally knows Tally's built-in groups.
+- `scripts/make-samples.mjs` makes fictitious supplier bills (PDF, phone photos, a WhatsApp forward, a handwritten cash memo, a Tamil bill) and a bank statement built from the demo's own HDFC ledger, with stories planted.
+
+**Tests:** Go tests for insights, card parsing, spoken-name matching, bank-line classification and voice; `scripts/tests/ui-ask.mjs` (33 checks, no AI); `scripts/tests/ui-voice.mjs` (Chrome's fake microphone, full path).
+
 ## 2. Organisation memory (a separate product; pitch doc exists)
 
 ✅ **Done:** schema v0.4 in `internal/db/schema.sql`: `app.mem_*` tables under forced row-level security.

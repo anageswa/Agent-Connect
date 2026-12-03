@@ -111,6 +111,13 @@ func (a *Assistant) rules(ctx context.Context, r Request, q string) (Answer, boo
 			}
 			if l, ok := books.MatchLedger(ledgers, q); ok {
 				in.Intent, in.Party = "ledger", &l.Name
+			} else if l, ok := books.MatchLedgerSpoken(ledgers, q); ok { // "சர்மா டிரேடர்ஸ்" as speech-to-text writes it
+				in.Intent, in.Party = "ledger", &l.Name
+			}
+		}
+		if in.Intent == "receivables" || in.Intent == "payables" { // "Sharma Traders எவ்வளவு பாக்கி?"
+			if l, ok := a.partyIn(ctx, r, q, in.Intent == "payables"); ok {
+				in.Intent, in.Party = "party_due", &l
 			}
 		}
 		if in.Intent == "" {
@@ -160,6 +167,8 @@ func (a *Assistant) rules(ctx context.Context, r Request, q string) (Answer, boo
 		}
 		if l, ok := books.MatchLedger(ledgers, q); ok && (in.Intent == "" || reStatement.MatchString(q)) {
 			in.Intent, in.Party = "ledger", &l.Name
+		} else if ok && (l.Group == "Sundry Debtors" || l.Group == "Sundry Creditors") { // "How much does Sharma Traders owe?"
+			in.Intent, in.Party = "party_due", &l.Name
 		}
 	}
 	if in.Intent == "" {
@@ -214,6 +223,8 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 				t.Rows = append(t.Rows, []string{b.Name, books.INR(b.Balance)})
 			}
 			ans.Table, ans.Sources = t, []books.Source{pos.Source}
+		case "party_due":
+			return a.partyDue(ctx, tx, r, *in.Party, l, &ans)
 		case "receivables", "payables":
 			pay := in.Intent == "payables"
 			ag, err := books.AgeingReport(ctx, tx, r.CompanyGUID, r.Today, pay)
@@ -415,6 +426,24 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 	if ans.Sources == nil {
 		ans.Sources = []books.Source{}
 	}
+	if ans.FollowUps == nil {
+		k := in.Intent
+		switch k {
+		case "top_customers":
+			k = "sales"
+		case "top_suppliers", "purchases":
+			k = "payables"
+		}
+		ans.FollowUps = followUps(k, l)
+	}
+	switch in.Intent {
+	case "receivables", "payables", "sales", "purchases", "top_customers", "top_suppliers", "expenses":
+		if ans.Table != nil && len(ans.Table.Links) == 0 { // first column is a ledger: tap a row for its entries
+			for _, row := range ans.Table.Rows {
+				ans.Table.Links = append(ans.Table.Links, row[0])
+			}
+		}
+	}
 	return ans, true, nil
 }
 
@@ -559,4 +588,107 @@ func voucherTable(rows []books.VoucherRow) *Table {
 		t.Rows = append(t.Rows, []string{v.Date, v.Type, v.Number, who, books.INR(v.Amount)})
 	}
 	return t
+}
+
+// partyIn finds a customer (or supplier) named in the question, in English or
+// in Tamil/Devanagari script.
+func (a *Assistant) partyIn(ctx context.Context, r Request, q string, suppliers bool) (string, bool) {
+	var ledgers []books.Ledger
+	if err := a.DB(ctx, func(tx pgx.Tx) error {
+		var err error
+		ledgers, err = books.Ledgers(ctx, tx, r.CompanyGUID)
+		return err
+	}); err != nil {
+		return "", false
+	}
+	g := "Sundry Debtors"
+	if suppliers {
+		g = "Sundry Creditors"
+	}
+	if l, ok := books.MatchLedger(ledgers, q, g); ok {
+		return l.Name, true
+	}
+	if l, ok := books.MatchLedgerSpoken(ledgers, q, g); ok {
+		return l.Name, true
+	}
+	return "", false
+}
+
+// partyDue answers "how much does X owe?" (or "how much do we owe X?") with
+// the party's open bills.
+func (a *Assistant) partyDue(ctx context.Context, tx pgx.Tx, r Request, party, l string, ans *Answer) error {
+	var ledgers []books.Ledger
+	ledgers, err := books.Ledgers(ctx, tx, r.CompanyGUID)
+	if err != nil {
+		return err
+	}
+	supplier := false
+	for _, x := range ledgers {
+		if x.Name == party {
+			supplier = x.Group == "Sundry Creditors"
+		}
+	}
+	bills, err := books.OpenBills(ctx, tx, r.CompanyGUID, r.Today, supplier)
+	if err != nil {
+		return err
+	}
+	t := &Table{Columns: []string{"Bill", "Date", "Due", "Amount", "Days late"}, Numeric: []bool{false, false, false, true, true}}
+	var total, overdue float64
+	maxLate := 0
+	for _, b := range bills {
+		if b.Party != party {
+			continue
+		}
+		total += b.Amount
+		late := int(r.Today.Sub(b.Due).Hours() / 24)
+		if late > 0 {
+			overdue += b.Amount
+			maxLate = max(maxLate, late)
+		} else {
+			late = 0
+		}
+		name := b.Name
+		if name == "" {
+			name = "—"
+		}
+		t.Rows = append(t.Rows, []string{name, b.Date.Format("2 Jan"), b.Due.Format("2 Jan"), books.INR(b.Amount), fmt.Sprint(late)})
+		t.Links = append(t.Links, party)
+	}
+	ans.Sources = []books.Source{{Report: "Bill-wise outstanding", Detail: party + ", as of " + r.Today.Format("2 Jan 2006"), Vouchers: len(t.Rows)}}
+	if total <= 0.5 {
+		ans.Headline = say(l, party+" has nothing outstanding", party+" का कोई बकाया नहीं", party+" நிலுவை எதுவும் இல்லை")
+		ans.Status = "good"
+		ans.Text = ans.Headline
+		ans.FollowUps = followUps("party_due", l)
+		return nil
+	}
+	if supplier {
+		ans.Headline = say(l, fmt.Sprintf("You owe %s %s", party, books.INR(total)), fmt.Sprintf("%s को %s देना है", party, books.INR(total)), fmt.Sprintf("%s-க்கு %s தர வேண்டும்", party, books.INR(total)))
+	} else {
+		ans.Headline = say(l, fmt.Sprintf("%s owes you %s", party, books.INR(total)), fmt.Sprintf("%s से %s लेना है", party, books.INR(total)), fmt.Sprintf("%s உங்களுக்கு %s தர வேண்டும்", party, books.INR(total)))
+	}
+	ans.Status = "good"
+	if overdue > 0 {
+		ans.Status = "watch"
+		if maxLate > 60 {
+			ans.Status = "bad"
+		}
+		ans.Points = append(ans.Points, say(l, fmt.Sprintf("%s is past the due date; the oldest bill is %d days late.", books.INR(overdue), maxLate),
+			fmt.Sprintf("%s समय से ऊपर है; सबसे पुराना बिल %d दिन लेट।", books.INR(overdue), maxLate),
+			fmt.Sprintf("%s தவணை கடந்தது; பழைய பில் %d நாள் தாமதம்.", books.INR(overdue), maxLate)))
+	}
+	if !supplier {
+		if ps, err := books.Payers(ctx, tx, r.CompanyGUID, r.Today); err == nil {
+			for _, p := range ps {
+				if p.Party == party && p.LastPaid != "" {
+					ans.Points = append(ans.Points, say(l, "Last paid ", "आख़िरी भुगतान ", "கடைசியாகச் செலுத்தியது ")+paidWhen(l, p)+say(l, ".", "।", "."))
+				}
+			}
+		}
+		ans.Actions = []Action{{Label: say(l, "Send a reminder", "रिमाइंडर भेजें", "நினைவூட்டல் அனுப்பு"), Kind: "navigate", Value: "reminders"}}
+	}
+	ans.Table = t
+	ans.Text = joinCard(*ans)
+	ans.FollowUps = followUps("party_due", l)
+	return nil
 }

@@ -3,6 +3,7 @@ package books
 import (
 	"context"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -26,8 +27,17 @@ type RecMatch struct {
 
 type RecUnmatched struct {
 	Line       StatementLine `json:"line"`
-	Suggestion string        `json:"suggestion"` // ready-to-preview draft text
+	Suggestion string        `json:"suggestion,omitempty"` // ready-to-preview draft text; empty when nothing should be posted
 	Party      string        `json:"party,omitempty"`
+	// Kind says what the line most likely is, so it isn't drafted blindly:
+	//   missing      an ordinary entry not yet in Tally (draft it)
+	//   bounce       a cheque deposit and its return; they cancel out, nothing to post
+	//   bounce_reverse  a returned cheque whose receipt is already in Tally (reverse it)
+	//   duplicate    same party, same amount paid again within a week (ask for a refund)
+	//   charges      bank charges
+	//   unknown_in   money in from someone who isn't a ledger in Tally (find out who)
+	Kind    string `json:"kind"`
+	Related string `json:"related,omitempty"` // date of the paired or earlier line
 }
 
 type Reconciliation struct {
@@ -108,11 +118,29 @@ func Reconcile(ctx context.Context, tx pgx.Tx, company, bank string, lines []Sta
 			parties = append(parties, l)
 		}
 	}
+	matchedParty := map[int]string{} // statement line -> party of the voucher it matched
+	for _, m := range rec.Matched {
+		for i := range lines {
+			if lines[i] == m.Line {
+				matchedParty[i] = m.Book.Party
+			}
+		}
+	}
+	partyOf := func(i int) string {
+		if p, ok := matchedParty[i]; ok && p != "" {
+			return p
+		}
+		if p, ok := MatchLedger(parties, lines[i].Desc); ok {
+			return p.Name
+		}
+		return ""
+	}
+	kind, related := classifyUnmatched(lines, parsed, lineDone, partyOf)
 	for i, l := range lines {
 		if lineDone[i] {
 			continue
 		}
-		u := RecUnmatched{Line: l}
+		u := RecUnmatched{Line: l, Kind: kind[i], Related: related[i]}
 		if p, ok := MatchLedger(parties, l.Desc); ok {
 			u.Party = p.Name
 		}
@@ -123,6 +151,15 @@ func Reconcile(ctx context.Context, tx pgx.Tx, company, bank string, lines []Sta
 		who := u.Party
 		if who == "" {
 			who = "?"
+		}
+		switch u.Kind {
+		case "bounce", "duplicate":
+			rec.OnlyInStatement = append(rec.OnlyInStatement, u) // nothing to post as it stands
+			continue
+		case "bounce_reverse":
+			u.Suggestion = "Paid " + INR(-l.Amount) + " to " + who + " from " + bank + when + " — cheque returned unpaid, reversing the receipt: " + strings.TrimSpace(l.Desc)
+			rec.OnlyInStatement = append(rec.OnlyInStatement, u)
+			continue
 		}
 		if l.Amount > 0 {
 			u.Suggestion = "Received " + INR(l.Amount) + " from " + who + " into " + bank + when + " — " + strings.TrimSpace(l.Desc)
@@ -139,4 +176,58 @@ func Reconcile(ctx context.Context, tx pgx.Tx, company, bank string, lines []Sta
 	rec.StatementNet = round(rec.StatementNet)
 	rec.Source = Source{"Bank reconciliation", bank + ", " + lo.Format("2 Jan") + " – " + hi.Format("2 Jan 2006"), len(st.Rows)}
 	return rec, nil
+}
+
+var (
+	reBounce  = regexp.MustCompile(`(?i)\b(RETURN|RTN|RETD|BOUNCE|DISHONOU?R|UNPAID|INSUFF)`)
+	reCharges = regexp.MustCompile(`(?i)\b(CHARGES?|CHGS|FEES?|COMMISSION|SMS ALERT|CHRG)\b`)
+)
+
+// classifyUnmatched says what each unmatched statement line most likely is.
+// lineDone marks lines already matched to Tally.
+func classifyUnmatched(lines []StatementLine, dates []time.Time, lineDone []bool, partyOf func(int) string) (kind, related []string) {
+	kind, related = make([]string, len(lines)), make([]string, len(lines))
+	near := func(a, b int, days float64) bool {
+		return !dates[a].IsZero() && !dates[b].IsZero() && math.Abs(dates[a].Sub(dates[b]).Hours()/24) <= days
+	}
+	same := func(a, b int) bool { return math.Abs(math.Abs(lines[a].Amount)-math.Abs(lines[b].Amount)) < 0.01 }
+	for i, l := range lines {
+		if lineDone[i] || kind[i] != "" {
+			continue
+		}
+		switch {
+		case l.Amount < 0 && reBounce.MatchString(l.Desc) && !reCharges.MatchString(l.Desc):
+			kind[i] = "missing"
+			for j, d := range lines { // the deposit this return undoes
+				if j != i && d.Amount > 0 && same(i, j) && near(i, j, 10) && !dates[j].After(dates[i]) {
+					related[i], related[j] = d.Date, l.Date
+					if lineDone[j] {
+						kind[i] = "bounce_reverse" // the receipt is already in Tally
+					} else {
+						kind[i], kind[j] = "bounce", "bounce"
+					}
+					break
+				}
+			}
+		case l.Amount < 0 && reCharges.MatchString(l.Desc):
+			kind[i] = "charges"
+		case l.Amount < 0:
+			kind[i] = "missing"
+			if p := partyOf(i); p != "" {
+				for j := range lines {
+					if j != i && lines[j].Amount < 0 && same(i, j) && near(i, j, 7) && partyOf(j) == p &&
+						(lineDone[j] || dates[j].Before(dates[i]) || (dates[j].Equal(dates[i]) && j < i)) {
+						kind[i], related[i] = "duplicate", lines[j].Date
+						break
+					}
+				}
+			}
+		default:
+			kind[i] = "missing"
+			if partyOf(i) == "" {
+				kind[i] = "unknown_in"
+			}
+		}
+	}
+	return kind, related
 }

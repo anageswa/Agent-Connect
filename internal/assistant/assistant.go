@@ -54,11 +54,12 @@ type Table struct {
 	Columns []string   `json:"columns"`
 	Numeric []bool     `json:"numeric"`
 	Rows    [][]string `json:"rows"`
+	Links   []string   `json:"links,omitempty"` // ledger behind each row: tap to see its entries
 }
 
 type Action struct {
 	Label string `json:"label"`
-	Kind  string `json:"kind"`  // navigate | draft
+	Kind  string `json:"kind"`  // navigate | draft | ask
 	Value string `json:"value"` // page name or draft text
 }
 
@@ -68,7 +69,13 @@ type Verification struct {
 }
 
 type Answer struct {
-	Text      string         `json:"text"`
+	Text      string         `json:"text"` // the whole answer as plain text (WhatsApp, history, MCP)
+	Headline  string         `json:"headline,omitempty"`
+	Status    string         `json:"status,omitempty"` // good | watch | bad
+	Points    []string       `json:"points,omitempty"`
+	Details   string         `json:"details,omitempty"` // behind "Explain more"
+	Chart     *Chart         `json:"chart,omitempty"`
+	FollowUps []string       `json:"follow_ups,omitempty"`
 	Tier      string         `json:"tier"` // cache | rules | classifier | agent | none
 	Via       string         `json:"via,omitempty"`
 	Sources   []books.Source `json:"sources"`
@@ -124,6 +131,21 @@ func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
 			a.record(ctx, r, "cache", ans.Cost)
 			return ans, nil
 		}
+	}
+
+	// Tier 1a: insight questions ("who should I call?", "did I pay anyone twice?").
+	if kind := insightIntent(q); kind != "" {
+		l := detectLang(q)
+		if r.Lang == "en" || r.Lang == "hi" || r.Lang == "ta" {
+			l = r.Lang
+		}
+		ans, err := a.runInsight(ctx, r, kind, l)
+		if err != nil {
+			return Answer{}, err
+		}
+		ans.Tier, ans.Via, ans.Cost = "rules", kind, &Cost{}
+		a.finish(ctx, r, key, version, &ans, start)
+		return ans, nil
 	}
 
 	// Tier 1: rules. Open-ended questions go straight to Claude when it's available.
@@ -191,6 +213,7 @@ func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
 
 func (a *Assistant) finish(ctx context.Context, r Request, key, version string, ans *Answer, start time.Time) {
 	ans.LatencyMS = time.Since(start).Milliseconds()
+	cardify(ans)
 	a.record(ctx, r, ans.Tier, ans.Cost)
 	if ans.Tier != "none" && (ans.Tier != "agent" || !(len(r.History) > 0 && IsFollowUp(r.Question))) {
 		a.store(ctx, key, version, *ans)

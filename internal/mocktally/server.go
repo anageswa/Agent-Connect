@@ -47,7 +47,8 @@ type Server struct {
 
 var defaultGroups = []string{"Primary", "Capital Account", "Current Assets", "Current Liabilities", "Bank Accounts",
 	"Cash-in-Hand", "Sundry Debtors", "Sundry Creditors", "Duties & Taxes", "Sales Accounts", "Purchase Accounts",
-	"Direct Expenses", "Indirect Expenses", "Direct Incomes", "Indirect Incomes", "Stock-in-Hand"}
+	"Direct Expenses", "Indirect Expenses", "Direct Incomes", "Indirect Incomes", "Stock-in-Hand", "Suspense A/c",
+	"Fixed Assets", "Loans (Liability)", "Investments"}
 
 func New(companyNames []string, booksFrom string) *Server {
 	s := &Server{companies: map[string]*company{}}

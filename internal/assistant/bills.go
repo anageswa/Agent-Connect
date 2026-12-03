@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -159,10 +160,14 @@ func (a *Assistant) ExtractBill(ctx context.Context, r Request, name, mime strin
 		pv.Errors = append(pv.Errors, fmt.Sprintf("Taxable value + GST (%s) doesn't equal the bill total (%s); check the figures.", books.INR(x.TaxableValue+tax), books.INR(x.Total)))
 	}
 	var lines float64
+	gstRate := 0.0
+	if x.TaxableValue > 0 {
+		gstRate = tax / x.TaxableValue
+	}
 	for _, l := range x.Lines {
 		lines += l.Amount
 		if l.Quantity > 0 && l.Rate > 0 && math.Abs(l.Quantity*l.Rate-l.Amount) > math.Max(1, 0.01*l.Amount) {
-			pv.Warnings = append(pv.Warnings, fmt.Sprintf("Line %q: quantity × rate ≠ amount.", l.Description))
+			pv.Warnings = append(pv.Warnings, lineMismatch(l.Description, l.Quantity, l.Rate, l.Amount, gstRate))
 		}
 	}
 	if len(x.Lines) > 0 && math.Abs(lines-x.TaxableValue) > math.Max(1, 0.01*x.TaxableValue) {
@@ -233,4 +238,17 @@ func (a *Assistant) ExtractBill(ctx context.Context, r Request, name, mime strin
 		pv.Warnings, pv.Errors = append(pv.Warnings, w...), append(pv.Errors, e...)
 	}
 	return pv, nil
+}
+
+// lineMismatch explains a line whose quantity × rate isn't its amount, with
+// the money involved, e.g. an overcharge to raise before paying.
+func lineMismatch(desc string, qty, rate, amount, gstRate float64) string {
+	want := math.Round(qty*rate*100) / 100
+	q := strconv.FormatFloat(qty, 'f', -1, 64)
+	if amount > want {
+		extra := amount - want
+		return fmt.Sprintf("Overcharged on %q: %s × %s is %s, but the bill says %s. That's %s more (%s with GST). Ask the supplier for a credit note before paying.",
+			desc, q, books.INR(rate), books.INR(want), books.INR(amount), books.INR(extra), books.INR(math.Round(extra*(1+gstRate))))
+	}
+	return fmt.Sprintf("Check %q: %s × %s is %s, but the bill says %s.", desc, q, books.INR(rate), books.INR(want), books.INR(amount))
 }

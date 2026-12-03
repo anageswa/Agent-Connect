@@ -71,6 +71,8 @@ function syncThemeColor() {
 
 // ---------- icons & logo (hand-drawn 24px strokes) ----------
 const ICONS = {
+  send: "M5 12h13M12 5l7 7-7 7",
+  mic: "M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
   dashboard: "M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z",
   ask: "M21 11.5a8.4 8.4 0 0 1-12.2 7.5L3 21l2-5.3A8.5 8.5 0 1 1 21 11.5z",
   cfo: "M3 17l6-6 4 4 8-8M15 7h6v6",
@@ -452,18 +454,30 @@ async function dashboardView() {
 }
 
 // ---------- ask ----------
-// Suggested questions follow the language the user picks.
 const LANGS = [["en", "English"], ["hi", "हिन्दी"], ["ta", "தமிழ்"]];
-const SUGGEST = {
-  en: ["Who owes us money?", "Bank balance", "Sales this month", "Profit this year", "Top customers", "Expenses last month",
-    "Statement of Sharma Traders", "Why did profit change between September and October, and what should I watch?"],
-  hi: ["कितना बकाया है?", "बैंक में कितना पैसा है?", "इस महीने की बिक्री कितनी है?", "इस साल मुनाफ़ा कितना हुआ?", "टॉप ग्राहक कौन हैं?",
-    "पिछले महीने का खर्च कितना था?", "Sharma Traders का खाता दिखाओ", "सितंबर और अक्टूबर के बीच मुनाफ़ा क्यों बदला, और मुझे किस पर ध्यान देना चाहिए?"],
-  ta: ["எவ்வளவு பாக்கி இருக்கு?", "வங்கியில் எவ்வளவு பணம் உள்ளது?", "இந்த மாதம் விற்பனை எவ்வளவு?", "இந்த ஆண்டு லாபம் என்ன?", "முன்னணி வாடிக்கையாளர்கள் யார்?",
-    "கடந்த மாதம் செலவு எவ்வளவு?", "Sharma Traders கணக்கைக் காட்டு", "செப்டம்பர், அக்டோபர் இடையே லாபம் ஏன் மாறியது? எதைக் கவனிக்க வேண்டும்?"],
+// Starter questions, grouped by what an owner worries about, in each language.
+const STARTERS = {
+  en: [["Today", ["What needs my attention today?", "Who should I call today?"]],
+    ["Money in", ["Who owes us money?", "Which customers are paying slower?"]],
+    ["Money out", ["Did I pay anyone twice?", "Is any supplier charging me more?"]],
+    ["Can I afford it?", ["Can I pay salaries and GST this month?", "Bank balance"]],
+    ["Profit", ["Why did profit change between September and October?", "Profit this year"]],
+    ["Stock & tax", ["What stock isn't moving?", "Which supplier bills are over 45 days (MSME)?", "Cash payments above 10,000"]]],
+  hi: [["Today", ["आज किन बातों पर ध्यान देना है?", "आज किसे फ़ोन करूँ?"]],
+    ["Money in", ["कितना बकाया है?", "कौन से ग्राहक देर से भुगतान कर रहे हैं?"]],
+    ["Money out", ["क्या किसी को दो बार भुगतान हुआ?", "कौन सा सप्लायर ज़्यादा दाम ले रहा है?"]],
+    ["Can I afford it?", ["क्या इस महीने वेतन और GST दे पाएँगे?", "बैंक में कितना पैसा है?"]],
+    ["Profit", ["सितंबर और अक्टूबर के बीच मुनाफ़ा क्यों बदला?", "इस साल मुनाफ़ा कितना हुआ?"]],
+    ["Stock & tax", ["कौन सा स्टॉक नहीं बिक रहा?", "कौन से सप्लायर बिल 45 दिन से पुराने हैं (MSME)?", "₹10,000 से ऊपर के नकद भुगतान"]]],
+  ta: [["Today", ["இன்னிக்கு என்ன கவனிக்கணும்?", "இன்னிக்கு யாருக்கு போன் பண்ணனும்?"]],
+    ["Money in", ["எவ்வளவு பாக்கி இருக்கு?", "யார் தாமதமாகப் பணம் தருகிறார்கள்?"]],
+    ["Money out", ["யாருக்காவது ரெண்டு தடவை பணம் போச்சா?", "எந்த சப்ளையர் விலை ஏற்றினார்?"]],
+    ["Can I afford it?", ["இந்த மாசம் சம்பளம், GST கொடுக்க முடியுமா?", "வங்கியில் எவ்வளவு பணம் உள்ளது?"]],
+    ["Profit", ["செப்டம்பர், அக்டோபர் இடையே லாபம் ஏன் மாறியது?", "இந்த ஆண்டு லாபம் என்ன?"]],
+    ["Stock & tax", ["எந்த சரக்கு விற்காமல் இருக்கு?", "45 நாளுக்கு மேல் உள்ள சப்ளையர் பில்கள் (MSME)?", "₹10,000-க்கு மேல் ரொக்கமாக கொடுத்தவை"]]],
 };
 const PLACEHOLDER = { en: "Ask about your books…", hi: "अपने खातों के बारे में पूछें… (हिन्दी या Hinglish)", ta: "உங்கள் கணக்குகள் பற்றிக் கேளுங்கள்… (தமிழ் அல்லது Tanglish)" };
-function lang() { const l = store.get("lang"); return SUGGEST[l] ? l : uiLang(); }
+function lang() { const l = store.get("lang"); return STARTERS[l] ? l : uiLang(); }
 function langSelect() {
   return el("select", { class: "no-tr lang-sel", "aria-label": "Language", onchange: (e) => { setUILang(e.target.value); location.reload(); } },
     UI_LANGS.map(([k, l]) => el("option", { value: k, selected: uiLang() === k }, l)));
@@ -476,13 +490,98 @@ function richText(t) {
     .map((part) => part.startsWith("**") && part.endsWith("**") ? el("strong", {}, part.slice(2, -2)) : part);
 }
 
-function answerView(a) {
+// An action button on an answer or a briefing card.
+function runAction(x, ask) {
+  if (x.kind === "ask") return ask(x.value);
+  if (x.kind === "draft") { S.draftText = x.value; location.hash = "#/entries"; return; }
+  location.hash = "#/" + x.value;
+}
+
+// The entries behind a figure: tap a row in an answer to see the ledger.
+async function ledgerSheet(name) {
+  const body = el("div", {}, el("p", { class: "muted" }, "Loading…"));
+  const close = () => bg.remove();
+  const bg = el("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) close(); } },
+    el("div", { class: "card modal sheet-modal", role: "dialog", "aria-label": name }, el("h2", {}, el("span", { class: "grow" }, name), el("button", { class: "btn sm", onclick: close }, "Close")), body));
+  document.body.append(bg); translateTree(bg);
+  const today = S.me.today, from = today.slice(0, 4) - (today.slice(5, 7) < "04" ? 1 : 0) + "-04-01";
+  try {
+    const st = (await api("/api/reports/ledger?" + q({ company: S.company, ledger: name, from, to: today }))).data;
+    const rows = st.rows.slice().reverse().slice(0, 15);
+    body.replaceChildren(el("p", { class: "small" }, tf("Balance now: {amount}", { amount: inr(Math.abs(st.closing)) + (st.closing >= 0 ? " Dr" : " Cr") })),
+      rows.length ? table(["Date", "Type", "Narration", "Debit", "Credit"], rows.map((v) => [v.date, v.type, v.narration.replace(/\s*\[seed:[^\]]+\]/, ""), v.debit ? inr(v.debit) : "", v.credit ? inr(v.credit) : ""]), [0, 0, 0, 1, 1])
+        : el("p", { class: "muted" }, "No entries this year."),
+      el("p", { class: "small muted" }, tf("Latest {n} entries this financial year, from Tally.", { n: rows.length })));
+    translateTree(body);
+  } catch (e) { body.replaceChildren(el("div", { class: "note bad" }, e.message)); }
+}
+
+function answerTable(t) {
+  const rowsAll = t.rows, linked = t.links && t.links.length === t.rows.length;
+  const wrap = el("div", { class: "card ans-table" });
+  const draw = (all) => {
+    const rows = all ? rowsAll : rowsAll.slice(0, 5);
+    const tb = table(t.columns, rows, t.numeric);
+    if (linked) tb.querySelectorAll("tbody tr").forEach((tr, i) => {
+      tr.classList.add("linked"); tr.tabIndex = 0; tr.title = tr.title || t.links[i];
+      tr.addEventListener("click", () => ledgerSheet(t.links[i]));
+      tr.addEventListener("keydown", (e) => { if (e.key === "Enter") ledgerSheet(t.links[i]); });
+    });
+    wrap.replaceChildren(...[tb,
+      !all && rowsAll.length > 5 ? el("button", { class: "btn sm", onclick: () => draw(true) }, tf("Show all {n}", { n: rowsAll.length })) : null,
+      linked ? el("p", { class: "small muted" }, "Tap a row to see its entries.") : null].filter(Boolean));
+    translateTree(wrap);
+  };
+  draw(false);
+  return wrap;
+}
+
+// A small line or bar chart for an answer card.
+function miniChart(c) {
+  const vals = c.series[0].values, n = vals.length;
+  const W = 640, H = 180, L = 56, R = 8, T = 8, B = 24, iw = W - L - R, ih = H - T - B;
+  const lo = Math.min(0, ...vals), hi = niceMax(Math.max(...vals, 1));
+  const y = (v) => T + ih - ((v - lo) / (hi - lo)) * ih, x = (i) => L + (n === 1 ? iw / 2 : (iw * i) / (n - 1));
+  const g = el("g", {});
+  for (let i = 0; i <= 3; i++) { const v = lo + ((hi - lo) * i) / 3; g.append(el("line", { class: "gridline", x1: L, x2: W - R, y1: y(v), y2: y(v) }), el("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, tick(v))); }
+  if (lo < 0) g.append(el("line", { class: "baseline", x1: L, x2: W - R, y1: y(0), y2: y(0) }));
+  if (c.kind === "bar") {
+    const bw = Math.max(4, iw / n * 0.6);
+    vals.forEach((v, i) => g.append(el("rect", { x: x(i) - bw / 2, y: Math.min(y(v), y(0)), width: bw, height: Math.abs(y(v) - y(0)), rx: 3, fill: "var(--series-1)" })));
+  } else {
+    g.append(el("path", { d: vals.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join(""), fill: "none", stroke: "var(--series-1)", "stroke-width": 2 }));
+    vals.forEach((v, i) => g.append(el("circle", { cx: x(i), cy: y(v), r: 3.5, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2 })));
+  }
+  const step = Math.ceil(n / 6);
+  c.labels.forEach((l, i) => { if (i % step === 0) g.append(el("text", { x: x(i), y: H - 6, "text-anchor": "middle" }, l)); });
+  vals.forEach((v, i) => {
+    const hit = el("rect", { class: "hit", x: x(i) - iw / n / 2, y: T, width: iw / n, height: ih });
+    hit.addEventListener("mousemove", (e) => showTip(e, [c.labels[i], c.series[0].name + " " + inr(v)]));
+    hit.addEventListener("mouseleave", hideTip);
+    g.append(hit);
+  });
+  return el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": c.series[0].name }, g);
+}
+
+async function shareAnswer(a, btn) {
+  const text = (a.text || a.headline) + "\n\n— " + tr("from AgentLayer, computed from our Tally books");
+  if (navigator.share) { try { await navigator.share({ text }); return; } catch { return; } }
+  window.open("https://wa.me/?text=" + encodeURIComponent(text), "_blank", "noopener");
+  btn.textContent = tr("Opened WhatsApp");
+}
+
+function answerView(a, ask) {
   const kids = [];
   if (a.notice === "ai_unavailable") kids.push(el("div", { class: "note warn" }, "AI analysis is unavailable right now, so this is the closest standard answer."));
   if (a.notice === "budget") kids.push(el("div", { class: "note warn" }, "This month's AI analysis limit is reached; standard answers still work."));
-  kids.push(el("div", { class: "text" }, richText(a.text)));
-  if (a.table && a.table.rows.length) kids.push(el("div", { class: "card", }, table(a.table.columns, a.table.rows, a.table.numeric)));
-  if (a.actions) kids.push(el("div", { class: "row" }, a.actions.map((x) => el("button", { class: x.kind === "watch" ? "btn sm primary" : "btn sm", onclick: async (e) => {
+  if (a.headline) {
+    kids.push(el("div", { class: "ans-head" }, a.status ? el("span", { class: "ans-dot " + a.status, "aria-hidden": "true" }) : null, el("span", {}, richText(a.headline))));
+    if (a.points && a.points.length) kids.push(el("ul", { class: "ans-points" }, a.points.map((p) => el("li", {}, richText(p)))));
+  } else kids.push(el("div", { class: "text" }, richText(a.text)));
+  if (a.chart && a.chart.series && a.chart.series[0].values.length) kids.push(el("div", { class: "chart ans-chart" }, miniChart(a.chart)));
+  if (a.table && a.table.rows.length) kids.push(answerTable(a.table));
+  if (a.details) kids.push(el("details", { class: "ans-more" }, el("summary", {}, "Explain more"), el("div", { class: "text small" }, richText(a.details))));
+  const acts = (a.actions || []).map((x) => el("button", { class: x.kind === "watch" ? "btn sm primary" : "btn sm", onclick: async (e) => {
     if (x.kind === "watch") { // alerts are saved only when the user confirms the read-back
       try {
         const r = await api("/api/watches", { method: "POST", body: { company: S.company, rule: JSON.parse(x.value), lang: lang() } });
@@ -490,7 +589,10 @@ function answerView(a) {
       } catch (err) { alertModal(err.message); }
       return;
     }
-    if (x.kind === "draft") { S.draftText = x.value; location.hash = "#/entries"; } else location.hash = "#/" + x.value; } }, x.label))));
+    runAction(x, ask); } }, x.label));
+  const share = el("button", { class: "btn sm ghost", onclick: (e) => shareAnswer(a, e.currentTarget) }, "Share");
+  kids.push(el("div", { class: "row ans-actions" }, ...acts, a.tier !== "none" ? share : null));
+  if (a.follow_ups && a.follow_ups.length) kids.push(el("div", { class: "suggest follow" }, a.follow_ups.map((f) => el("button", { class: "chip", onclick: () => ask(f) }, f))));
   const meta = el("div", { class: "meta" });
   const [label, cls] = TIER[a.tier] || ["", ""];
   if (label) meta.append(el("span", { class: "tier " + cls }, label));
@@ -499,45 +601,127 @@ function answerView(a) {
       ? el("span", { class: "unverified", title: a.verified.unverified.join(", ") }, "⚠ " + a.verified.unverified.length + " figure(s) not found in reports")
       : el("span", { class: "verified" }, "✓ " + a.verified.checked + " figure(s) match your books"));
   }
-  if (a.cost) meta.append(el("span", {}, a.cost.usd > 0 ? `$${a.cost.usd.toFixed(4)} · ${a.cost.calls} call(s) · ${(a.cost.input_tokens + a.cost.cache_read_tokens + a.cost.cache_write_tokens).toLocaleString()} in / ${a.cost.output_tokens.toLocaleString()} out${a.cost.cache_read_tokens ? " · " + a.cost.cache_read_tokens.toLocaleString() + " cached" : ""}` : "$0 AI cost"));
-  meta.append(el("span", {}, (a.latency_ms / 1000).toFixed(2) + " s"));
   kids.push(meta);
-  if (a.sources && a.sources.length) kids.push(el("details", {}, el("summary", {}, "Where these numbers come from"),
-    el("ul", { class: "small muted" }, a.sources.map((s) => el("li", {}, `${s.report}: ${s.detail}${s.vouchers ? ` (${s.vouchers} vouchers)` : ""}`)))));
-  return el("div", { class: "msg bot" }, kids);
+  const tech = [];
+  if (a.cost) tech.push(a.cost.usd > 0 ? `$${a.cost.usd.toFixed(4)} · ${a.cost.calls} call(s) · ${(a.cost.input_tokens + a.cost.cache_read_tokens + a.cost.cache_write_tokens).toLocaleString()} in / ${a.cost.output_tokens.toLocaleString()} out` : "$0 AI cost");
+  if (a.latency_ms !== undefined) tech.push((a.latency_ms / 1000).toFixed(2) + " s");
+  if ((a.sources && a.sources.length) || tech.length) kids.push(el("details", {}, el("summary", {}, "Where these numbers come from"),
+    el("ul", { class: "small muted" }, (a.sources || []).map((s) => el("li", {}, `${s.report}: ${s.detail}${s.vouchers ? ` (${s.vouchers} vouchers)` : ""}`)),
+      tech.length ? el("li", { class: "no-tr" }, tech.join(" · ")) : null)));
+  return el("div", { class: "msg bot" + (a.status ? " st-" + a.status : "") }, kids);
+}
+
+// The morning briefing: what needs attention, worked out from the books.
+function briefingView(ask) {
+  const box = el("div", { class: "briefing" }, el("div", { class: "brief skeleton" }), el("div", { class: "brief skeleton" }));
+  api("/api/briefing?" + q({ company: S.company, lang: lang() })).then((r) => {
+    const cards = r.cards || [];
+    box.replaceChildren(...(cards.length ? cards.map((c) => el("div", { class: "brief " + c.status },
+      el("div", { class: "brief-title" }, el("span", { class: "ans-dot " + c.status, "aria-hidden": "true" }), c.title),
+      el("div", { class: "small brief-body" }, c.body),
+      c.action ? el("button", { class: "btn sm", onclick: () => runAction(c.action, ask) }, c.action.label) : null))
+      : [el("div", { class: "brief good" }, el("div", { class: "brief-title" }, "Nothing needs your attention today."))]));
+    translateTree(box);
+  }).catch(() => box.replaceChildren());
+  return box;
 }
 
 function askView() {
   const log = el("div", { class: "chat", "aria-live": "polite" });
-  const chipSlot = el("div", {});
-  const hero = () => el("div", { class: "hero" }, logoMark("mark"), el("h2", {}, "Ask about your books"), el("p", {}, "Try one of these, or type your own question."), chips);
-  const redraw = () => S.chat.length ? (chipSlot.replaceChildren(chips), log.replaceChildren(...S.chat.map((m) => m.role === "user" ? el("div", { class: "msg user" }, m.text) : m.pending ? el("div", { class: "msg bot thinking" }, "Looking at your books…") : m.error ? el("div", { class: "msg bot note bad" }, m.error) : answerView(m.answer)))) : log.replaceChildren(hero());
+  const starters = el("div", { class: "starters" });
+  const drawStarters = () => starters.replaceChildren(...STARTERS[lang()].map(([g, qs]) => el("div", { class: "starter-group" },
+    el("div", { class: "small muted starter-label" }, g), el("div", { class: "suggest" }, qs.map((x) => el("button", { class: "chip", onclick: () => ask(x) }, x))))));
+  let brief = null;
+  const hero = () => el("div", { class: "hero ask-home" },
+    el("h2", {}, "Today"), brief || (brief = briefingView(ask)),
+    el("h2", {}, "Ask about your books"), el("p", { class: "muted" }, "Tap a question, speak, or type your own."), starters);
+  const redraw = () => S.chat.length
+    ? log.replaceChildren(...S.chat.map((m) => m.role === "user" ? el("div", { class: "msg user" }, m.text) : m.pending ? el("div", { class: "msg bot thinking" }, "Looking at your books…") : m.error ? el("div", { class: "msg bot note bad" }, m.error) : answerView(m.answer, ask)))
+    : log.replaceChildren(hero());
   const input = el("input", { type: "text", enterkeyhint: "send", autocomplete: "off", placeholder: PLACEHOLDER[lang()], maxlength: 500, "aria-label": "Question" });
-  const chips = el("div", { class: "suggest" });
-  const drawChips = () => chips.replaceChildren(...SUGGEST[lang()].map((s) => el("button", { class: "chip", onclick: () => ask(s) }, s)));
   const langTabs = el("div", { class: "tabs", role: "tablist", "aria-label": "Language" }, LANGS.map(([k, label]) =>
     el("button", { role: "tab", "aria-selected": String(lang() === k), class: lang() === k ? "active" : null, onclick: (e) => {
       store.set("lang", k); store.set("rem-lang", k);
       [...e.target.parentNode.children].forEach((b) => { b.classList.toggle("active", b === e.target); b.setAttribute("aria-selected", String(b === e.target)); });
-      input.placeholder = PLACEHOLDER[k]; drawChips(); } }, label)));
-  drawChips();
+      input.placeholder = PLACEHOLDER[k]; drawStarters(); brief = null; if (!S.chat.length) { redraw(); translateTree(log); } } }, label)));
+  drawStarters();
   async function ask(text) {
     text = text.trim(); if (!text) return;
     const history = S.chat.filter((m) => !m.pending && !m.error).slice(-6).map((m) => ({ role: m.role, text: m.role === "user" ? m.text : m.answer.text }));
     S.chat.push({ role: "user", text }); const slot = { role: "assistant", pending: true }; S.chat.push(slot); redraw(); input.value = "";
     try { slot.answer = await api("/api/ask", { method: "POST", body: { company: S.company, question: text, history: [] .concat(history.length > 4 ? history.slice(-4) : history) } }); }
     catch (e) { slot.error = e.message; }
-    slot.pending = false; redraw();
+    slot.pending = false; redraw(); translateTree(log);
     const last = log.lastElementChild; if (last) last.scrollIntoView({ block: "start", behavior: "smooth" }); // read the new answer from its top
   }
   redraw();
   if (S.askText) { const t = S.askText; S.askText = ""; setTimeout(() => ask(t)); }
+  const mic = micButton(input, lang);
   const notice = S.me.ai_enabled ? null : el("div", { class: "note info" }, "AI is off on this server (no API key). Standard questions are answered instantly from your books; open-ended analysis needs Claude.");
   return el("div", {}, notice, log, el("div", { class: "composer" },
-    langTabs, chipSlot,
-    el("form", { onsubmit: (e) => { e.preventDefault(); ask(input.value); } }, input, el("button", { class: "btn primary" }, "Ask")),
-    el("div", { class: "row small muted composer-foot" }, el("button", { class: "btn sm", onclick: () => { S.chat = []; redraw(); } }, "New conversation"),
+    langTabs,
+    el("form", { onsubmit: (e) => { e.preventDefault(); ask(input.value); } }, input, mic, el("button", { class: "btn primary ask-send", "aria-label": tr("Ask") }, icon("send"), el("span", { class: "send-label" }, "Ask"))), mic && mic.status,
+    el("div", { class: "row small muted composer-foot" }, el("button", { class: "btn sm", onclick: () => { S.chat = []; brief = null; redraw(); translateTree(log); } }, "New conversation"),
       "Answers are computed from your synced Tally data; AI only explains them.")));
+}
+
+// tr() with {placeholders} filled in after translation.
+function tf(str, vars) { return tr(str).replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? ""); }
+const KIND_LABEL = { bounce: "Bounced cheque", bounce_reverse: "Bounced cheque", duplicate: "Possible duplicate", charges: "Bank charges", unknown_in: "Unknown sender", missing: "To post" };
+
+// ---------- voice ----------
+// Speech goes into the text box for the user to check and send; nothing is
+// asked or drafted straight from speech. On a server with its own speech
+// service the clip is posted there (audio stays on your infrastructure);
+// otherwise the browser's built-in recognition is used.
+const SPEECH_LANG = { en: "en-IN", hi: "hi-IN", ta: "ta-IN" };
+function micButton(target, langOf) {
+  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const server = S.me.voice === "server" && navigator.mediaDevices && window.MediaRecorder;
+  if (!server && !(S.me.voice === "browser" && Rec)) return null;
+  const btn = el("button", { type: "button", class: "btn mic", "aria-pressed": "false", "aria-label": tr("Speak"),
+    title: tr(server ? "Speak" : "Speak (uses your browser's speech service)") }, icon("mic"));
+  const status = el("div", { class: "mic-status small muted", "aria-live": "polite" });
+  btn.status = status;
+  let stop = null;
+  const say = (m) => { status.textContent = m ? tr(m) : ""; };
+  const on = (v) => { btn.classList.toggle("on", v); btn.setAttribute("aria-pressed", String(v)); };
+  const put = (t, base) => { target.value = (base ? base + " " : "") + t; target.dispatchEvent(new Event("input", { bubbles: true })); };
+  async function viaServer() {
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+    catch { say("Microphone blocked. Allow it in your browser's site settings."); return; }
+    const type = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4"].find((t) => MediaRecorder.isTypeSupported(t)) || "";
+    const rec = new MediaRecorder(stream, type ? { mimeType: type } : {});
+    const chunks = []; rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    const t0 = Date.now(), tick = setInterval(() => { status.textContent = tr("Listening… tap to stop") + " " + Math.round((Date.now() - t0) / 1000) + "s"; }, 500);
+    const limit = setTimeout(() => stop && stop(), 60000);
+    rec.onstop = async () => {
+      clearInterval(tick); clearTimeout(limit); stream.getTracks().forEach((t) => t.stop()); stop = null; on(false);
+      say("Turning speech into text…"); btn.disabled = true;
+      try {
+        const fd = new FormData(); fd.append("company", S.company); fd.append("lang", langOf());
+        fd.append("audio", new Blob(chunks, { type: (rec.mimeType || type || "audio/webm").split(";")[0] }), "speech");
+        const r = await fetch("/api/voice/transcribe", { method: "POST", body: fd, credentials: "same-origin", headers: { "X-Requested-With": "agentlayer", "X-UI-Lang": uiLang() } });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+        if (d.text) { put(d.text, target.value.trim()); say("Check the text, then send."); target.focus(); } else say("Didn't catch that. Try again, a little closer to the phone.");
+      } catch (e) { status.textContent = tr(e.message); }
+      btn.disabled = false;
+    };
+    rec.start(); on(true); say("Listening… tap to stop"); stop = () => { if (rec.state !== "inactive") rec.stop(); };
+  }
+  function viaBrowser() {
+    const rec = new Rec(); rec.lang = SPEECH_LANG[langOf()] || "en-IN"; rec.interimResults = true; rec.continuous = false;
+    const base = target.value.trim(); let heard = "", failed = false;
+    rec.onresult = (e) => { heard = [...e.results].map((r) => r[0].transcript).join(""); put(heard, base); };
+    rec.onerror = (e) => { failed = true; say(e.error === "not-allowed" || e.error === "service-not-allowed" ? "Microphone blocked. Allow it in your browser's site settings." : e.error === "no-speech" ? "Didn't catch that. Try again, a little closer to the phone." : "Voice isn't available right now; please type."); };
+    rec.onend = () => { stop = null; on(false); if (!failed) say(heard ? "Check the text, then send." : ""); target.focus(); };
+    try { rec.start(); } catch { say("Voice isn't available right now; please type."); return; }
+    on(true); say("Listening… tap to stop"); stop = () => rec.stop();
+  }
+  btn.addEventListener("click", () => (stop ? stop() : server ? viaServer() : viaBrowser()));
+  return btn;
 }
 
 // ---------- reports ----------
@@ -731,6 +915,7 @@ function filePicker(input, label) {
 async function entriesView() {
   const wrap = el("div", {});
   const text = el("textarea", { placeholder: "e.g. Paid ₹12,500 to Om Logistics from HDFC  ·  Received 1.2 lakh from Sharma Traders  ·  Electricity bill 8,400 paid yesterday", maxlength: 500, "aria-label": "Describe the entry" });
+  const draftMic = micButton(text, uiLang);
   text.value = S.draftText || ""; S.draftText = "";
   const preview = el("div", {});
   const list = el("div", {});
@@ -899,9 +1084,17 @@ async function entriesView() {
         pv.errors.forEach((e) => kids.push(el("div", { class: "note bad" }, e)));
         pv.warnings.forEach((w) => kids.push(el("div", { class: "note warn" }, "⚠ " + w)));
         if (pv.voucher && pv.voucher.entries && pv.voucher.entries.length) {
-          kids.push(voucherTable(pv.voucher));
+          // What it was booked to (goods, freight, repairs…) can be changed; the server checks it again on submit.
+          const heads = (S.ledgers || []).filter((l) => ["Purchase Accounts", "Direct Expenses", "Indirect Expenses"].includes(l.group));
+          const vt = el("div", {}, voucherTable(pv.voucher));
+          let edited = false;
+          const head = heads.length ? el("label", { class: "vfield bill-head" }, el("span", { class: "small muted" }, "Booked to"),
+            el("select", { "aria-label": "Booked to", onchange: (e) => { pv.voucher.entries[0].ledger = e.target.value; edited = true; vt.replaceChildren(voucherTable(pv.voucher)); translateTree(vt); } },
+              heads.map((l) => el("option", { value: l.name, selected: l.name === pv.voucher.entries[0].ledger }, `${l.name} (${l.group})`)))) : null;
+          if (head) kids.push(head);
+          kids.push(vt);
           kids.push(el("button", { class: "btn primary", disabled: pv.errors.length > 0, onclick: async (e) => { e.target.disabled = true;
-            try { await api("/api/drafts", { method: "POST", body: { company: S.company, text: pv.voucher.narration, method: "ai", voucher: pv.voucher } }); e.target.replaceWith(el("span", { class: "note good" }, "Sent for approval")); loadList(); }
+            try { await api("/api/drafts", { method: "POST", body: { company: S.company, text: pv.voucher.narration, method: "ai", voucher: pv.voucher, edited } }); e.target.replaceWith(el("span", { class: "note good" }, "Sent for approval")); loadList(); }
             catch (x2) { e.target.disabled = false; alertModal(x2.message); } } }, "Submit purchase for approval"));
         }
         return el("div", { class: "card" }, kids);
@@ -912,7 +1105,7 @@ async function entriesView() {
   wrap.append(canDraft ? el("div", { class: "card" }, el("h2", {}, "Upload supplier bills"), el("div", { class: "row" }, filePicker(billInput, "Choose bill photos or PDFs"),
       el("button", { class: "btn primary", onclick: readBills }, "Read bills"), el("span", { class: "small muted" }, "Photos or PDFs, up to 5 × 10 MB. AI reads them; GST maths is double-checked; files aren't stored.")), billOut) : null,
     canDraft ? el("div", { class: "card" }, el("h2", {}, "Draft an entry"), text, sugg,
-    el("div", { class: "row" }, el("button", { class: "btn primary", onclick: doPreview }, "Preview"),
+    el("div", { class: "row" }, el("button", { class: "btn primary", onclick: doPreview }, "Preview"), draftMic, draftMic && draftMic.status,
       el("span", { class: "small muted" }, "Payments and receipts. You review it, an owner approves it, then it posts to Tally.")), preview) : null,
     el("h2", {}, "Entries"), list);
   if (text.value) setTimeout(doPreview);
@@ -1033,11 +1226,33 @@ async function bankrecView() {
       const lines = statementLines(parseCSV(await file.files[0].text())); // parsed here, on your device
       out.replaceChildren(el("p", { class: "muted" }, `Matching ${lines.length} statement lines…`));
       const r = await api("/api/bankrec/match", { method: "POST", body: { company: S.company, bank: bankSel.value, lines } });
+      const draft = (t) => { S.draftText = t; location.hash = "#/entries"; };
+      const day = (d) => d ? new Date(d + "T00:00:00").toLocaleDateString(uiLang() === "en" ? "en-IN" : uiLang() + "-IN", { day: "numeric", month: "short" }) : "";
+      const decide = r.only_in_statement.filter((u) => ["bounce", "duplicate", "unknown_in"].includes(u.kind)).length;
+      const what = (u) => {
+        const v = { party: u.party || "?", amount: inr(Math.abs(u.line.amount)), date: day(u.related) };
+        const note = (cls, text, ...btns) => el("div", { class: "rec-what" }, el("span", { class: "badge " + cls }, tr(KIND_LABEL[u.kind])), el("div", { class: "small" }, tf(text, v)), btns.length ? el("div", { class: "row" }, ...btns) : null);
+        const b = (label, fn, primary) => el("button", { class: "btn sm" + (primary ? " primary" : ""), onclick: fn }, tf(label, v));
+        switch (u.kind) {
+          case "bounce": return u.line.amount < 0
+            ? note("bad", "Cheque from {party} bounced (deposited {date}). The deposit and the return cancel out, so there's nothing to post. Their dues are still open.", b("Remind {party}", () => { location.hash = "#/reminders"; }, true))
+            : note("bad", "Cheque deposit that came back unpaid on {date}. Nothing to post.");
+          case "bounce_reverse": return note("bad", "Cheque from {party} bounced, but the receipt is already in Tally. It needs reversing, and their dues reopen.", b("Draft reversal", () => draft(u.suggestion), true));
+          case "duplicate": return note("warn", "Looks like a second payment to {party}: the same amount went out on {date}. Ask them to refund it or adjust it against the next bill.",
+            b("Copy message to {party}", async (e) => {
+              const msg = tf("Dear {party}, our records show we paid you {amount} twice, on {date} and {date2}. Please refund the extra payment or adjust it against our next bill. Thank you.", { ...v, date2: day(u.line.date) });
+              try { await navigator.clipboard.writeText(msg); e.target.textContent = tr("Copied"); } catch { alertModal(msg); }
+            }, true), b("It's a real payment", () => draft(u.suggestion)));
+          case "charges": return note("muted", "Bank charges.", b("Draft entry", () => draft(u.suggestion)));
+          case "unknown_in": return note("warn", "Money from someone who isn't in Tally. Find out who sent it before posting.", b("Draft (pick party)", () => draft(u.suggestion)));
+        }
+        return note("muted", "Not in Tally yet.", b(u.party ? "Draft entry" : "Draft (pick party)", () => draft(u.suggestion), true));
+      };
       out.replaceChildren(
-        el("div", { class: "grid kpis" }, ...[["Matched", r.matched.length], ["In statement, not in books", r.only_in_statement.length], ["In books, not in statement", r.only_in_books.length]]
+        el("div", { class: "grid kpis" }, ...[["Matched", r.matched.length], ["To post", r.only_in_statement.length - decide], ["Need a decision", decide], ["In books, not in statement", r.only_in_books.length]]
           .map(([l, v]) => el("div", { class: "card kpi" }, el("div", { class: "label" }, l), el("div", { class: "value" }, v)))),
-        el("div", { class: "card" }, el("h2", {}, "In the statement but not in Tally"), r.only_in_statement.length ? table(["Date", "Description", "Amount", ""],
-          r.only_in_statement.map((u) => [u.line.date, u.line.desc, inr(u.line.amount), el("button", { class: "btn sm", onclick: () => { S.draftText = u.suggestion; location.hash = "#/entries"; } }, u.party ? "Draft entry" : "Draft (pick party)")]), [0, 0, 1, 0]) : el("p", { class: "muted" }, "Nothing missing.")),
+        el("div", { class: "card" }, el("h2", {}, "In the statement but not in Tally"), r.only_in_statement.length ? el("div", { class: "scroll" }, table(["Date", "Description", "Amount", "What it is"],
+          r.only_in_statement.map((u) => [u.line.date, u.line.desc, inr(u.line.amount), what(u)]), [0, 0, 1, 0])) : el("p", { class: "muted" }, "Nothing missing.")),
         el("div", { class: "card" }, el("h2", {}, "In Tally but not on the statement"), r.only_in_books.length ? table(["Date", "Type", "Narration", "Debit", "Credit"],
           r.only_in_books.map((v) => [v.date, v.type, v.narration, v.debit ? inr(v.debit) : "", v.credit ? inr(v.credit) : ""]), [0, 0, 0, 1, 1]) : el("p", { class: "muted" }, "Everything in Tally cleared the bank.")),
         el("details", {}, el("summary", {}, `${r.matched.length} matched lines`), table(["Statement date", "Description", "Amount", "Tally date", "Voucher"],

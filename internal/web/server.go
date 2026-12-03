@@ -64,6 +64,7 @@ type Server struct {
 	wa            *waConfig
 	waQueue       chan waMsg
 	push          *webpush.Sender
+	voice         *voiceConfig
 }
 
 func init() { _ = mime.AddExtensionType(".webmanifest", "application/manifest+json") }
@@ -71,7 +72,7 @@ func init() { _ = mime.AddExtensionType(".webmanifest", "application/manifest+js
 func New(pool *pgxpool.Pool, claude *assistant.Claude, log *slog.Logger, cfg Config) *Server {
 	s := &Server{pool: pool, claude: claude, log: log, secret: cfg.Secret, secureCookies: cfg.SecureCookies,
 		showCost: cfg.ShowCostOverride, demoApprovers: cfg.DemoApproversFile, now: cfg.Now,
-		loginLimit: newLimiter(10, 5), askLimit: newLimiter(40, 20), dataKey: cfg.DataKey, wa: waFromEnv(), push: cfg.Push}
+		loginLimit: newLimiter(10, 5), askLimit: newLimiter(40, 20), dataKey: cfg.DataKey, wa: waFromEnv(), push: cfg.Push, voice: voiceFromEnv()}
 	if s.now == nil {
 		s.now = time.Now
 	}
@@ -117,6 +118,7 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/me", "", s.handleMe)
 	api("GET /api/dashboard", "", s.handleDashboard)
 	api("POST /api/ask", "", s.handleAsk)
+	api("GET /api/briefing", "", s.handleBriefing)
 	api("GET /api/ledgers", "", s.handleLedgers)
 	api("GET /api/reports/{name}", "", s.handleReport)
 	api("GET /api/export/receivables.csv", "", s.handleReceivablesCSV)
@@ -141,6 +143,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerWhatsApp(mux, api)
 	s.registerWatches(api)
 	s.registerPush(api)
+	s.registerVoice(api)
 	mux.HandleFunc("POST /mcp", s.handleMCP) // own auth: API token, not the session cookie
 	mux.HandleFunc("GET /mcp", s.handleMCP)  // answers 405: no SSE stream
 	return securityHeaders(mux)
@@ -152,7 +155,7 @@ func securityHeaders(h http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(self), geolocation=()")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
 		}
@@ -181,6 +184,8 @@ func (s *Server) authed(roles string, h func(http.ResponseWriter, *http.Request,
 			limit = 52 << 20 // up to 5 bills x 10 MB
 		case strings.HasPrefix(r.URL.Path, "/api/bankrec/"):
 			limit = 4 << 20
+		case strings.HasPrefix(r.URL.Path, "/api/voice/"):
+			limit = maxVoiceBytes + 64<<10
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		h(w, r, sess)
@@ -288,7 +293,7 @@ func (s *Server) settings(ctx context.Context, tx pgx.Tx) settings {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess Session) {
-	out := map[string]any{"name": sess.Name, "role": sess.Role, "user_id": sess.UserID, "ai_enabled": s.claude != nil}
+	out := map[string]any{"name": sess.Name, "role": sess.Role, "user_id": sess.UserID, "ai_enabled": s.claude != nil, "voice": s.voice.mode()}
 	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
 		cs, err := books.Companies(r.Context(), tx)
 		if err != nil {
