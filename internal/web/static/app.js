@@ -713,12 +713,20 @@ function micButton(target, langOf) {
   }
   function viaBrowser() {
     const rec = new Rec(); rec.lang = SPEECH_LANG[langOf()] || "en-IN"; rec.interimResults = true; rec.continuous = false;
-    const base = target.value.trim(); let heard = "", failed = false;
-    rec.onresult = (e) => { heard = [...e.results].map((r) => r[0].transcript).join(""); put(heard, base); };
-    rec.onerror = (e) => { failed = true; say(e.error === "not-allowed" || e.error === "service-not-allowed" ? "Microphone blocked. Allow it in your browser's site settings." : e.error === "no-speech" ? "Didn't catch that. Try again, a little closer to the phone." : "Voice isn't available right now; please type."); };
-    rec.onend = () => { stop = null; on(false); if (!failed) say(heard ? "Check the text, then send." : ""); target.focus(); };
-    try { rec.start(); } catch { say("Voice isn't available right now; please type."); return; }
-    on(true); say("Listening… tap to stop"); stop = () => rec.stop();
+    const base = target.value.trim(); let heard = "", failed = false, ended = false;
+    const finish = () => { if (ended) return; ended = true; clearTimeout(watch); clearTimeout(cap); stop = null; on(false); };
+    // Some browsers (notably iOS Safari / installed PWAs) accept start() and
+    // then never fire any event. Watchdogs keep the button from hanging:
+    // no start/result within 5 s, or 30 s total, ends the attempt cleanly.
+    const watch = setTimeout(() => { if (!heard) { failed = true; say("Voice isn't responding here; please type, or try Chrome."); try { rec.abort(); } catch {} finish(); } }, 5000);
+    const cap = setTimeout(() => { try { rec.stop(); } catch {} setTimeout(() => { try { rec.abort(); } catch {} finish(); }, 1500); }, 30000);
+    rec.onstart = () => clearTimeout(watch);
+    rec.onresult = (e) => { clearTimeout(watch); heard = [...e.results].map((r) => r[0].transcript).join(""); put(heard, base); };
+    rec.onerror = (e) => { failed = true; say(e.error === "not-allowed" || e.error === "service-not-allowed" ? "Microphone blocked. Allow it in your browser's site settings." : e.error === "no-speech" ? "Didn't catch that. Try again, a little closer to the phone." : e.error === "audio-capture" ? "No microphone found on this device." : "Voice isn't available right now; please type."); };
+    rec.onend = () => { finish(); if (!failed) say(heard ? "Check the text, then send." : ""); target.focus(); };
+    try { rec.start(); } catch { clearTimeout(watch); clearTimeout(cap); say("Voice isn't available right now; please type."); return; }
+    on(true); say("Listening… tap to stop");
+    stop = () => { try { rec.stop(); } catch {} setTimeout(() => { try { rec.abort(); } catch {} finish(); if (!failed) say(heard ? "Check the text, then send." : ""); }, 1500); };
   }
   btn.addEventListener("click", () => (stop ? stop() : server ? viaServer() : viaBrowser()));
   return btn;
