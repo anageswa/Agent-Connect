@@ -141,6 +141,7 @@ func exportCollection(company, tdlType string, fetch []string, filter string) st
 // the last sync lets the connector skip unchanged data with one cheap call.
 type Company struct {
 	Name, GUID, BooksFrom string
+	Country               string // e.g. "India", "United Arab Emirates" (verify the field on real TallyPrime)
 	AltMst, AltVch        int64
 }
 
@@ -154,7 +155,7 @@ func encodeUTF16LE(s string) []byte {
 }
 
 func (c *Client) Companies(ctx context.Context) ([]Company, error) {
-	root, err := c.post(ctx, exportCollection("", "Company", []string{"NAME", "GUID", "BOOKSFROM", "ALTMSTID", "ALTVCHID"}, ""))
+	root, err := c.post(ctx, exportCollection("", "Company", []string{"NAME", "GUID", "BOOKSFROM", "ALTMSTID", "ALTVCHID", "COUNTRYNAME"}, ""))
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +165,7 @@ func (c *Client) Companies(ctx context.Context) ([]Company, error) {
 	var out []Company
 	for _, n := range root.FindAll("COMPANY") {
 		f := ToFields(n)
-		co := Company{Name: NameOf(f), GUID: n.ChildText("GUID"), BooksFrom: n.ChildText("BOOKSFROM"),
+		co := Company{Name: NameOf(f), GUID: n.ChildText("GUID"), BooksFrom: n.ChildText("BOOKSFROM"), Country: n.ChildText("COUNTRYNAME"),
 			AltMst: atoi(n.ChildText("ALTMSTID")), AltVch: atoi(n.ChildText("ALTVCHID"))}
 		if co.Name != "" && co.GUID != "" {
 			out = append(out, co)

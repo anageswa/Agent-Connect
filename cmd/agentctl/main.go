@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -12,8 +13,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
+	"agentlayer/internal/bench"
 	"agentlayer/internal/db"
+	"agentlayer/internal/llm"
 	"agentlayer/internal/pki"
 	"agentlayer/internal/seed"
 	"agentlayer/internal/tally"
@@ -32,6 +36,9 @@ const usage = `agentctl <command> [flags]
   settings set  -tenant <uuid> [-show-ai-cost] [-budget-usd 2]                      (ADMIN_DATABASE_URL)
   seed          -tally http://127.0.0.1:9000 -company "Agent Demo Pvt Ltd" [-from 2026-04-01 -to 2026-11-30 -educational -per-day 1]
   stats         -tenant <uuid>                               (QUERY_DATABASE_URL, low-privilege role)
+  bench         -models bench/models.json [-runs 1 -roles classifier,analysis,vision -samples demo/samples -json out.json]
+                Runs the benchmark cases through each model and prints pass rate, cost and speed.
+                Needs a running demo (ADMIN_DATABASE_URL) and each provider's API key. Spends money.
 `
 
 func main() {
@@ -163,6 +170,8 @@ func main() {
 		err = runSeed(ctx, args)
 	case "stats":
 		err = runStats(ctx, args)
+	case "bench":
+		err = runBench(ctx, args)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -197,7 +206,12 @@ func runSeed(ctx context.Context, args []string) error {
 	educational := fs.Bool("educational", true, "only use dates Educational Mode accepts")
 	perDay := fs.Int("per-day", 1, "volume multiplier (for load tests)")
 	inventory := fs.Bool("inventory", true, "add stock items and item lines (turn off if real Tally rejects item lines in accounting view)")
+	profile := fs.String("profile", "india", "demo company's country: india (rupees, GST) or uae (dirhams, VAT)")
 	_ = fs.Parse(args)
+	pf, ok := seed.Profiles[*profile]
+	if !ok {
+		return fmt.Errorf("unknown -profile %q (india or uae)", *profile)
+	}
 	f, err := time.Parse("2006-01-02", *from)
 	if err != nil {
 		return err
@@ -206,7 +220,7 @@ func runSeed(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	plan := seed.Generate(f, t, *educational, *perDay, 42, *inventory)
+	plan := seed.GenerateFor(pf, f, t, *educational, *perDay, 42, *inventory)
 	fmt.Printf("plan: %d ledgers, %d vouchers\n", len(plan.Ledgers), len(plan.Vouchers))
 	rep, err := seed.Apply(ctx, tally.New(*url), *company, plan, 50, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	fmt.Printf("ledgers created %d (already there %d), vouchers created %d (already there %d)\n",
@@ -259,4 +273,50 @@ func runStats(ctx context.Context, args []string) error {
 		fmt.Println("(no rows visible)")
 	}
 	return rows.Err()
+}
+
+func runBench(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("bench", flag.ExitOnError)
+	models := fs.String("models", "bench/models.json", "models to test (providers as in AI_CONFIG, then a list of models)")
+	runs := fs.Int("runs", 1, "runs per case; a case counts as passed only if it passes every run")
+	roles := fs.String("roles", "classifier,analysis,vision", "roles to test")
+	samples := fs.String("samples", "demo/samples", "directory with the sample bills")
+	company := fs.String("company", "Agent Demo Pvt Ltd", "company to test on")
+	jsonOut := fs.String("json", "", "also write every result to this file")
+	conc := fs.Int("concurrency", 4, "cases run at once per model")
+	_ = fs.Parse(args)
+	f, err := bench.LoadFile(*models)
+	if err != nil {
+		return fmt.Errorf("models file: %w", err)
+	}
+	dsn := os.Getenv("ADMIN_DATABASE_URL")
+	if dsn == "" {
+		return fmt.Errorf("ADMIN_DATABASE_URL is required")
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	var tenant, guid string
+	if err := pool.QueryRow(ctx, `SELECT tenant_id::text, guid FROM app.companies WHERE name = $1 LIMIT 1`, *company).Scan(&tenant, &guid); err != nil {
+		return fmt.Errorf("company %q: %w", *company, err)
+	}
+	want := map[llm.Role]bool{}
+	for _, r := range strings.Split(*roles, ",") {
+		want[llm.Role(strings.TrimSpace(r))] = true
+	}
+	ist := time.FixedZone("IST", 5*3600+1800)
+	now := time.Now().In(ist)
+	res, err := bench.Run(ctx, f, bench.Options{Pool: pool, Tenant: tenant, Company: guid, CompanyName: *company,
+		Today: time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, ist), Runs: *runs, Samples: *samples,
+		Roles: want, Concurrency: *conc, Log: os.Stderr})
+	if *jsonOut != "" {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		if werr := os.WriteFile(*jsonOut, b, 0o644); werr != nil {
+			return werr
+		}
+	}
+	fmt.Print(bench.Markdown(bench.Summarize(res)))
+	return err
 }

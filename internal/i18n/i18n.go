@@ -1,4 +1,4 @@
-// Package i18n holds server-generated sentences in English, Hindi and Tamil.
+// Package i18n holds server-generated sentences in English, Hindi, Tamil, Malayalam and Arabic.
 // Templates use fmt verbs; arguments (amounts, names, days) are filled in as-is.
 package i18n
 
@@ -35,10 +35,11 @@ var cat = map[string][3]string{ // en, hi, ta
 	"act.stock":     {"Clear dead stock: %s", "डेड स्टॉक निकालें: %s", "விற்காத சரக்கை விற்றுத் தீர்க்கவும்: %s"},
 	"act.stock.det": {"%.0f units (%s) unsold for 60+ days.", "%.0f यूनिट (%s) 60+ दिन से नहीं बिके।", "%.0f அலகுகள் (%s) 60+ நாட்களாக விற்கவில்லை."},
 	// --- forecast assumptions ---
-	"asm.dso": {"Customers pay %.0f days after the bill (current DSO); overdue bills are collected over the next 2 weeks.", "ग्राहक बिल के %.0f दिन बाद भुगतान करते हैं (मौजूदा DSO); ओवरड्यू बिल अगले 2 हफ़्तों में वसूल होते हैं।", "வாடிக்கையாளர்கள் பில்லுக்குப் பிறகு %.0f நாட்களில் செலுத்துகிறார்கள் (தற்போதைய DSO); தாமதமான பில்கள் அடுத்த 2 வாரங்களில் வசூலாகும்."},
-	"asm.dpo": {"Suppliers are paid %.0f days after the bill (current DPO).", "सप्लायर्स को बिल के %.0f दिन बाद भुगतान होता है (मौजूदा DPO)।", "சப்ளையர்களுக்கு பில்லுக்குப் பிறகு %.0f நாட்களில் செலுத்தப்படுகிறது (தற்போதைய DPO)."},
-	"asm.run": {"New sales continue at %s/week and new purchases at %s/week (last 12 weeks, incl. GST).", "नई बिक्री %s/हफ़्ता और नई खरीद %s/हफ़्ता की दर से जारी (पिछले 12 हफ़्ते, GST सहित)।", "புதிய விற்பனை வாரம் %s, புதிய கொள்முதல் வாரம் %s என தொடரும் (கடந்த 12 வாரங்கள், GST உட்பட)."},
-	"asm.exp": {"Recurring expenses repeat at the last 3 months' average on their usual day; GST of about %s is paid on the 20th.", "नियमित ख़र्च पिछले 3 महीनों के औसत से अपनी सामान्य तारीख़ पर; लगभग %s GST 20 तारीख़ को।", "வழக்கமான செலவுகள் கடந்த 3 மாத சராசரியில் வழக்கமான தேதியில்; சுமார் %s GST 20ஆம் தேதி செலுத்தப்படும்."},
+	"asm.dso":     {"Customers pay %.0f days after the bill (current DSO); overdue bills are collected over the next 2 weeks.", "ग्राहक बिल के %.0f दिन बाद भुगतान करते हैं (मौजूदा DSO); ओवरड्यू बिल अगले 2 हफ़्तों में वसूल होते हैं।", "வாடிக்கையாளர்கள் பில்லுக்குப் பிறகு %.0f நாட்களில் செலுத்துகிறார்கள் (தற்போதைய DSO); தாமதமான பில்கள் அடுத்த 2 வாரங்களில் வசூலாகும்."},
+	"asm.dpo":     {"Suppliers are paid %.0f days after the bill (current DPO).", "सप्लायर्स को बिल के %.0f दिन बाद भुगतान होता है (मौजूदा DPO)।", "சப்ளையர்களுக்கு பில்லுக்குப் பிறகு %.0f நாட்களில் செலுத்தப்படுகிறது (தற்போதைய DPO)."},
+	"asm.run":     {"New sales continue at %s/week and new purchases at %s/week (last 12 weeks, incl. GST).", "नई बिक्री %s/हफ़्ता और नई खरीद %s/हफ़्ता की दर से जारी (पिछले 12 हफ़्ते, GST सहित)।", "புதிய விற்பனை வாரம் %s, புதிய கொள்முதல் வாரம் %s என தொடரும் (கடந்த 12 வாரங்கள், GST உட்பட)."},
+	"asm.exp":     {"Recurring expenses repeat at the last 3 months' average on their usual day; GST of about %s is paid on the 20th.", "नियमित ख़र्च पिछले 3 महीनों के औसत से अपनी सामान्य तारीख़ पर; लगभग %s GST 20 तारीख़ को।", "வழக்கமான செலவுகள் கடந்த 3 மாத சராசரியில் வழக்கமான தேதியில்; சுமார் %s GST 20ஆம் தேதி செலுத்தப்படும்."},
+	"asm.exp.vat": {"Recurring expenses repeat at the last 3 months' average on their usual day; VAT of about %s a quarter is paid by the 28th after each quarter ends.", "नियमित ख़र्च पिछले 3 महीनों के औसत से अपनी सामान्य तारीख़ पर; हर तिमाही लगभग %s VAT, तिमाही ख़त्म होने के बाद 28 तारीख़ तक।", "வழக்கமான செலவுகள் கடந்த 3 மாத சராசரியில் வழக்கமான தேதியில்; ஒவ்வொரு காலாண்டும் சுமார் %s VAT, காலாண்டு முடிந்ததும் 28ஆம் தேதிக்குள்."},
 	// --- month-end close ---
 	"cl.sync":     {"Books synced from Tally", "Tally से खाते सिंक", "Tally-இலிருந்து கணக்குகள் ஒத்திசைவு"},
 	"cl.sync.ok":  {"Last sync %s", "आख़िरी सिंक %s", "கடைசி ஒத்திசைவு %s"},
@@ -61,6 +62,9 @@ var cat = map[string][3]string{ // en, hi, ta
 	"cl.gst":      {"Previous month's GST paid", "पिछले महीने का GST जमा", "முந்தைய மாத GST செலுத்தப்பட்டது"},
 	"cl.gst.ok":   {"GST liability equals this month's tax only.", "GST देनदारी सिर्फ़ इस महीने के टैक्स जितनी है।", "GST பொறுப்பு இந்த மாத வரிக்கு மட்டுமே சமம்."},
 	"cl.gst.bad":  {"GST liability %s is more than this month's %s: an earlier month may be unpaid.", "GST देनदारी %s इस महीने के %s से ज़्यादा है: पिछला महीना बकाया हो सकता है।", "GST பொறுப்பு %s, இந்த மாத %s ஐ விட அதிகம்: முந்தைய மாதம் செலுத்தப்படாமல் இருக்கலாம்."},
+	"cl.vat":      {"Previous quarter's VAT paid", "पिछली तिमाही का VAT जमा", "முந்தைய காலாண்டு VAT செலுத்தப்பட்டது"},
+	"cl.vat.ok":   {"VAT liability equals this quarter's VAT only.", "VAT देनदारी सिर्फ़ इस तिमाही के VAT जितनी है।", "VAT பொறுப்பு இந்தக் காலாண்டு VAT-க்கு மட்டுமே சமம்."},
+	"cl.vat.bad":  {"VAT liability %s is more than this quarter's %s: an earlier return may be unpaid.", "VAT देनदारी %s इस तिमाही के %s से ज़्यादा है: पिछला रिटर्न बकाया हो सकता है।", "VAT பொறுப்பு %s, இந்தக் காலாண்டின் %s ஐ விட அதிகம்: முந்தைய ரிட்டர்ன் செலுத்தப்படாமல் இருக்கலாம்."},
 	"cl.old":      {"Receivables over 90 days followed up", "90+ दिन का बकाया फ़ॉलो-अप", "90+ நாள் நிலுவை தொடர் நடவடிக்கை"},
 	"cl.old.ok":   {"Nothing is over 90 days.", "90 दिन से पुराना कुछ नहीं।", "90 நாட்களுக்கு மேல் எதுவும் இல்லை."},
 	"cl.old.bad":  {"%s is over 90 days old: send reminders or provide for doubtful debts.", "%s 90 दिन से पुराना है: रिमाइंडर भेजें या संदिग्ध कर्ज़ का प्रावधान करें।", "%s 90 நாட்களுக்கு மேல் பழையது: நினைவூட்டல் அனுப்புங்கள் அல்லது ஐயக்கடன் ஒதுக்கீடு செய்யுங்கள்."},
@@ -96,15 +100,25 @@ var cat = map[string][3]string{ // en, hi, ta
 	"wa.more":     {"…and %d more in the app", "…और %d ऐप में", "…மேலும் %d செயலியில்"},
 }
 
-func idx(lang string) int {
-	switch lang {
-	case "hi":
-		return 1
-	case "ta":
-		return 2
+// Langs are the supported languages, in the order every [en, hi, ta, ml, ar]
+// list uses: English, Hindi, Tamil, Malayalam, Arabic.
+var Langs = []string{"en", "hi", "ta", "ml", "ar"}
+
+// Index is lang's position in Langs (0 = English for anything unknown).
+func Index(lang string) int {
+	for i, l := range Langs {
+		if l == lang {
+			return i
+		}
 	}
 	return 0
 }
+
+// Supported reports whether lang is one of Langs.
+func Supported(lang string) bool { return lang != "" && Langs[Index(lang)] == lang }
+
+// RTL reports whether lang is written right to left.
+func RTL(lang string) bool { return lang == "ar" }
 
 // T returns the sentence for key in lang, formatted with args.
 func T(lang, key string, args ...any) string {
@@ -112,7 +126,13 @@ func T(lang, key string, args ...any) string {
 	if !ok {
 		return key
 	}
-	s := v[idx(lang)]
+	s := ""
+	switch i := Index(lang); {
+	case i < 3:
+		s = v[i]
+	default:
+		s = more[key][i-3]
+	}
 	if s == "" {
 		s = v[0]
 	}
@@ -122,10 +142,21 @@ func T(lang, key string, args ...any) string {
 	return fmt.Sprintf(s, args...)
 }
 
+// Pick returns the entry for lang from a list in Langs order, falling back to
+// English when the list is shorter or the entry is empty.
+func Pick(lang string, v ...string) string {
+	if i := Index(lang); i < len(v) && v[i] != "" {
+		return v[i]
+	}
+	if len(v) == 0 {
+		return ""
+	}
+	return v[0]
+}
+
 // Norm maps any input to a supported language code.
 func Norm(l string) string {
-	switch l {
-	case "hi", "ta":
+	if Supported(l) {
 		return l
 	}
 	return "en"

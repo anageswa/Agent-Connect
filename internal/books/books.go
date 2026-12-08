@@ -67,16 +67,17 @@ func (p Period) String() string {
 type Company struct {
 	GUID, Name string
 	LastSync   time.Time
+	Region     string // IN | AE
 }
 
 func Companies(ctx context.Context, tx pgx.Tx) ([]Company, error) {
-	rows, err := tx.Query(ctx, `SELECT guid, name, last_sync_at FROM app.companies ORDER BY name`)
+	rows, err := tx.Query(ctx, `SELECT guid, name, last_sync_at, region FROM app.companies ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Company, error) {
 		var c Company
-		return c, r.Scan(&c.GUID, &c.Name, &c.LastSync)
+		return c, r.Scan(&c.GUID, &c.Name, &c.LastSync, &c.Region)
 	})
 }
 

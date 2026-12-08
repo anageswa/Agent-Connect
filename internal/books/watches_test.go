@@ -57,7 +57,8 @@ func TestWatchCheck(t *testing.T) {
 
 func TestMatchItem(t *testing.T) {
 	items := []StockRow{{Item: "PVC Pipe"}, {Item: "PVC Pipe 2in"}, {Item: "Steel Rod"}}
-	for q, want := range map[string]string{"alert me if pvc pipe 2in stock drops below 50": "PVC Pipe 2in", "steel rod below 10": "Steel Rod", "copper wire below 5": ""} {
+	for q, want := range map[string]string{"alert me if pvc pipe 2in stock drops below 50": "PVC Pipe 2in", "steel rod below 10": "Steel Rod", "copper wire below 5": "",
+		"Steel": "Steel Rod", "pvc": "", "pipe 2in": "PVC Pipe 2in", "ro": ""} {
 		if got, _ := MatchItem(items, q); got != want {
 			t.Errorf("%q: got %q want %q", q, got, want)
 		}

@@ -232,5 +232,23 @@ func MatchItem(items []StockRow, text string) (string, bool) {
 			best = it.Item
 		}
 	}
-	return best, best != ""
+	if best != "" {
+		return best, true
+	}
+	// A short name ("Copper Wire" for "Copper Wire 2.5sqmm (90m)"), as the AI
+	// often writes it: accept it only when exactly one item contains it.
+	short := strings.TrimSpace(t)
+	if len(short) < 3 {
+		return "", false
+	}
+	var only string
+	for _, it := range items {
+		if strings.Contains(" "+normalize(it.Item)+" ", " "+short+" ") {
+			if only != "" {
+				return "", false // ambiguous: "PVC Pipe" could be either size
+			}
+			only = it.Item
+		}
+	}
+	return only, only != ""
 }

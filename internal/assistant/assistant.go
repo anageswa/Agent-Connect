@@ -4,8 +4,8 @@
 //
 //	tier 0  cache       same question + same data version -> stored answer      ($0)
 //	tier 1  rules       keyword/Hinglish intent router -> SQL report + template ($0)
-//	tier 2  classifier  Claude Haiku maps an unusual phrasing to a known intent  (~$0.0001)
-//	tier 3  agent       Claude Opus, low effort, read-only tools, cached prompt  (~cents)
+//	tier 2  classifier  a small model maps an unusual phrasing to a known intent  (~$0.0001)
+//	tier 3  agent       a strong model, low effort, read-only tools, cached prompt  (~cents)
 //
 // plus: compact tool results, capped tool iterations, per-tenant monthly
 // budget (agent tier pauses, rules keep working), and usage recorded per call.
@@ -27,6 +27,8 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"agentlayer/internal/books"
+	"agentlayer/internal/i18n"
+	"agentlayer/internal/llm"
 	"agentlayer/internal/telemetry"
 )
 
@@ -88,8 +90,8 @@ type Answer struct {
 }
 
 type Assistant struct {
-	DB     Scoped
-	Claude *Claude // nil = rules-only mode
+	DB Scoped
+	AI *llm.Set // nil = rules-only mode
 }
 
 func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
@@ -136,7 +138,7 @@ func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
 	// Tier 1a: insight questions ("who should I call?", "did I pay anyone twice?").
 	if kind := insightIntent(q); kind != "" {
 		l := detectLang(q)
-		if r.Lang == "en" || r.Lang == "hi" || r.Lang == "ta" {
+		if i18n.Supported(r.Lang) {
 			l = r.Lang
 		}
 		ans, err := a.runInsight(ctx, r, kind, l)
@@ -148,8 +150,8 @@ func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
 		return ans, nil
 	}
 
-	// Tier 1: rules. Open-ended questions go straight to Claude when it's available.
-	analysis := a.Claude != nil && NeedsAnalysis(q)
+	// Tier 1: rules. Open-ended questions go straight to the AI when it's available.
+	analysis := a.AI != nil && NeedsAnalysis(q)
 	var ans Answer
 	var ok bool
 	var err error
@@ -165,7 +167,7 @@ func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
 		return ans, nil
 	}
 
-	if a.Claude == nil {
+	if a.AI == nil {
 		ans = Answer{Tier: "none", Text: "AI analysis isn't enabled on this server, so I can only answer the standard questions. Try: " +
 			"\"Who owes us money?\", \"Bank balance\", \"Sales this month\", \"Profit this year\", \"Expenses last month\", " +
 			"\"Statement of Sharma Traders\", or ask in Hinglish: \"kitna paisa baki hai?\"", Cost: &Cost{}}
@@ -196,7 +198,7 @@ func (a *Assistant) Ask(ctx context.Context, r Request) (Answer, error) {
 	}
 	ans, err = a.agent(ctx, r, q, cost)
 	if err != nil {
-		// Degrade, don't fail: Claude unavailable (outage, no credits) -> standard answer if one exists.
+		// Degrade, don't fail: AI unavailable (outage, no credits) -> standard answer if one exists.
 		a.record(ctx, r, "agent", cost)
 		if fb, ok, ferr := a.rules(ctx, r, q); ferr == nil && ok {
 			fb.Tier, fb.Cost, fb.Notice = "rules", cost, "ai_unavailable"

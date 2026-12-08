@@ -21,7 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"agentlayer/internal/assistant"
+	"agentlayer/internal/llm"
 	"agentlayer/internal/web"
 	"agentlayer/internal/webpush"
 )
@@ -31,9 +31,11 @@ func main() {
 	showCost := flag.Bool("show-cost", false, "show AI cost on answers for every tenant (operator/demo mode)")
 	demoApprovers := flag.String("demo-approvers-file", "", "DEMO ONLY: write pinned approver keys here for a local connector")
 	secure := flag.Bool("secure-cookies", false, "mark cookies Secure (set when served over HTTPS)")
-	analysis := flag.String("analysis-model", assistant.DefaultModels.Analysis, "Claude model for open-ended analysis")
-	classifier := flag.String("classifier-model", assistant.DefaultModels.Classifier, "Claude model for routing and extraction")
-	vision := flag.String("vision-model", assistant.DefaultModels.Vision, "Claude model for reading bills (images and PDFs)")
+	// Default models, on Anthropic. AI_CONFIG (a JSON file or JSON) can put
+	// each role on any provider; see internal/llm/config.go and docs/AI-MODELS.md.
+	analysis := flag.String("analysis-model", llm.Defaults[llm.Analysis].Model, "Anthropic model for open-ended analysis, unless AI_CONFIG sets one")
+	classifier := flag.String("classifier-model", llm.Defaults[llm.Classifier].Model, "Anthropic model for routing and extraction, unless AI_CONFIG sets one")
+	vision := flag.String("vision-model", llm.Defaults[llm.Vision].Model, "Anthropic model for reading bills, unless AI_CONFIG sets one")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	if tr := telemetry.Init(telemetry.FromEnv(), log); tr != nil {
@@ -92,16 +94,29 @@ func main() {
 	} else {
 		log.Warn("WEB_VAPID_KEY_FILE not set: push notifications are off")
 	}
-	claude := assistant.NewClaude(os.Getenv("ANTHROPIC_API_KEY"), assistant.Models{Analysis: *analysis, Classifier: *classifier, Vision: *vision})
-	if claude == nil {
-		log.Warn("ANTHROPIC_API_KEY not set: rules-only mode (standard questions work, AI analysis and AI drafting are off)")
+	aiCfg, err := llm.ParseConfig(os.Getenv("AI_CONFIG"))
+	if err != nil {
+		log.Error("AI config", "err", err)
+		os.Exit(1)
+	}
+	models, aiOff, err := llm.Resolve(aiCfg, map[llm.Role]llm.RoleConfig{
+		llm.Analysis:   {Provider: "anthropic", Model: *analysis},
+		llm.Classifier: {Provider: "anthropic", Model: *classifier},
+		llm.Vision:     {Provider: "anthropic", Model: *vision},
+	}, os.Getenv)
+	if err != nil {
+		log.Error("AI config", "err", err)
+		os.Exit(1)
+	}
+	if models == nil {
+		log.Warn(aiOff + ". Rules-only mode: standard questions work; AI analysis, bill reading and AI drafting are off")
 	} else {
-		log.Info("Claude enabled", "analysis", *analysis, "classifier", *classifier)
+		log.Info("AI enabled", models.Describe()...)
 	}
 	if *demoApprovers != "" {
 		log.Warn("DEMO MODE: approver keys will be written to a local file for the connector; never use in production", "file", *demoApprovers)
 	}
-	app := web.New(pool, claude, log, web.Config{Secret: secret, SecureCookies: *secure, ShowCostOverride: *showCost,
+	app := web.New(pool, models, log, web.Config{Secret: secret, SecureCookies: *secure, ShowCostOverride: *showCost,
 		DemoApproversFile: *demoApprovers, DataKey: dataKey, Push: push})
 	go app.RunScheduler(ctx)
 	srv := &http.Server{

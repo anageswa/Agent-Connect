@@ -160,7 +160,7 @@ func (s *Server) waText(ctx context.Context, u *waUser, text string) []waOut {
 		n, _ := strconv.Atoi(m[1] + m[2] + m[3])
 		return s.waStopNth(ctx, u, n)
 	case reLangWord.MatchString(t):
-		l := map[string]string{"english": "en", "ஆங்கிலம்": "en", "अंग्रेज़ी": "en", "hindi": "hi", "हिन्दी": "hi", "हिंदी": "hi", "tamil": "ta", "தமிழ்": "ta"}[strings.ToLower(t)]
+		l := map[string]string{"english": "en", "ஆங்கிலம்": "en", "अंग्रेज़ी": "en", "hindi": "hi", "हिन्दी": "hi", "हिंदी": "hi", "tamil": "ta", "தமிழ்": "ta", "malayalam": "ml", "മലയാളം": "ml", "arabic": "ar", "العربية": "ar", "عربي": "ar"}[strings.ToLower(t)]
 		return s.waSetLang(ctx, u, l)
 	}
 	if m := reQuoteNew.FindStringSubmatch(t); m != nil {
@@ -282,7 +282,7 @@ func (s *Server) waSettings(u *waUser) []waOut {
 }
 
 func (s *Server) waSetLang(ctx context.Context, u *waUser, l string) []waOut {
-	if l != "en" && l != "hi" && l != "ta" {
+	if !i18n.Supported(l) {
 		return s.waSettings(u)
 	}
 	u.Lang = l
@@ -1073,9 +1073,15 @@ func (s *Server) waSchedule(ctx context.Context, u *waUser, pack string) []waOut
 
 // ---------- reminders (forwardable messages + statement links) ----------
 
-// reminderText is the customer-facing reminder in English, Hindi or Tamil.
+// reminderText is the customer-facing reminder in the given language.
 func reminderText(lang, party, company string, outstanding float64, oldest int) string {
 	switch lang {
+	case "ml":
+		return fmt.Sprintf("നമസ്കാരം %s, %s-ൽ നിന്നുള്ള ഒരു സൗഹൃദ ഓർമ്മപ്പെടുത്തൽ: നിങ്ങളുടെ അക്കൗണ്ടിൽ %s കുടിശ്ശികയുണ്ട് (ഏറ്റവും പഴയ ബിൽ %d ദിവസം). ദയവായി എത്രയും വേഗം പണം അടയ്ക്കുക. നന്ദി!",
+			party, company, books.INR(outstanding), oldest)
+	case "ar":
+		return fmt.Sprintf("عزيزي %s، تذكير ودّي من %s بأن مبلغ %s مستحق على حسابكم (أقدم فاتورة %d يومًا). نرجو السداد في أقرب وقت. شكرًا لكم!",
+			party, company, books.INR(outstanding), oldest)
 	case "hi":
 		return fmt.Sprintf("नमस्ते %s जी, %s की ओर से याद दिलाना था कि आपके खाते में %s बकाया है (सबसे पुराना बिल %d दिन)। कृपया जल्द भुगतान करें। धन्यवाद!",
 			party, company, books.INR(outstanding), oldest)

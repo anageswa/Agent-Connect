@@ -130,7 +130,7 @@ func (e *Engine) syncKind(ctx context.Context, c tally.Company, k tally.Kind, su
 		if err != nil {
 			return fmt.Errorf("fetch (%d,%d]: %w", lo, hi, err)
 		}
-		b := proto.Batch{CompanyGUID: c.GUID, CompanyName: c.Name, Kind: k.Name, FromAlterID: lo, ToAlterID: hi, Records: recs}
+		b := proto.Batch{CompanyGUID: c.GUID, CompanyName: c.Name, CompanyCountry: c.Country, Kind: k.Name, FromAlterID: lo, ToAlterID: hi, Records: recs}
 		b.IdempotencyKey = batchKey(e.cfg.DeviceID, b)
 		res, err := e.up.Upload(ctx, b)
 		if err != nil {
@@ -166,7 +166,7 @@ func (e *Engine) reconcileKind(ctx context.Context, c tally.Company, k tally.Kin
 		return nil
 	}
 	sort.Strings(guids)
-	b := proto.Batch{CompanyGUID: c.GUID, CompanyName: c.Name, Kind: k.Name, Reconcile: true, LiveGUIDs: guids}
+	b := proto.Batch{CompanyGUID: c.GUID, CompanyName: c.Name, CompanyCountry: c.Country, Kind: k.Name, Reconcile: true, LiveGUIDs: guids}
 	b.IdempotencyKey = batchKey(e.cfg.DeviceID, b)
 	res, err := e.up.Upload(ctx, b)
 	if err != nil {

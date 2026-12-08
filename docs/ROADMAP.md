@@ -68,9 +68,11 @@ The answer cache is keyed by company and question (`cacheKey` in `internal/assis
 Langfuse traces (§3) record which tier answered each question. Every month, mine the questions that went to the agent tier, cluster them, and turn the frequent ones into free rule templates (`internal/assistant/rules.go`). A cost-per-answer chart is investor proof.
 
 ### 1.10 📋 Learned router (RouteLLM idea)
-Once Langfuse holds a few thousand real questions, train a router that picks rules, Haiku or Opus per question. [RouteLLM](https://github.com/lm-sys/RouteLLM) (Apache-2.0) reported more than 2× lower cost at the same quality. Its default router uses OpenAI embeddings; retrain with a different embedding or a small classifier, because the AI must be Claude.
+Once Langfuse holds a few thousand real questions, train a router that picks rules, Haiku or Opus per question. [RouteLLM](https://github.com/lm-sys/RouteLLM) (Apache-2.0) reported more than 2× lower cost at the same quality. Its default router uses OpenAI embeddings. Any embedding or small classifier works, since the models are configurable per role (docs/AI-MODELS.md).
 
-### 1.11 📋 MSME-Bench (evaluation)
+### 1.11 🔜 MSME-Bench (evaluation)
+**v0 built (7 Dec 2026):** `agentctl bench` runs 40 tasks per model across the three roles, and reports pass rate, cost, time and tokens (docs/BENCHMARK.md). It hasn't been run on all models yet; most of them need an OpenRouter key.
+
 200+ real tasks in English, Hindi and Tamil, each scored by whether it succeeds in 8 of 8 repeated runs (the τ-bench pass^k idea). Run it in CI on prompt or model changes. It gives the pitch a reliability number.
 
 ### 1.12 📋 Harden against hidden instructions in bills and messages (CaMeL pattern)
@@ -256,6 +258,36 @@ Plan and research: `docs/DEMO-ASK-PLAN.md`. Voice and DigitalOcean hosting: `doc
 
 **Tests:** Go tests for insights, card parsing, spoken-name matching, bank-line classification and voice; `scripts/tests/ui-ask.mjs` (33 checks, no AI); `scripts/tests/ui-voice.mjs` (Chrome's fake microphone, full path).
 
+### 1.22 ✅ Any AI provider, chosen per role (7 Dec 2026)
+- All AI calls go through `internal/llm`. Each role (classifier, analysis, vision) picks its own provider and model in `AI_CONFIG`, a JSON file or inline JSON. Nothing else in the code depends on a vendor.
+- Providers: Anthropic's own API (keeps prompt caching, effort and refusal fallbacks), and any OpenAI-compatible server. OpenAI, OpenRouter, Gemini, DeepSeek and Ollama are built in; vLLM, Groq and private gateways can be declared with a `base_url`.
+- Each model needs a price, so budgets and cost reports stay accurate. Keys come only from environment variables or key files. A missing key means rules-only mode; a configuration mistake stops the server from starting.
+- Tested live: Opus, Haiku through the OpenAI protocol (tool loop), and a local Qwen3-VL through Ollama (sorting, alerts, reading a bill photo). See docs/AI-MODELS.md.
+- **Next:** shrink photos before sending them, which cut one bill from 5,968 to 1,241 tokens. Let a vision provider declare that it can't take PDFs (Ollama, vLLM), so the app can say so or turn the PDF into an image.
+
+
+### 1.23 ✅ Malayalam and Arabic (8 Dec 2026)
+- **What:** the app, the free rules tier, the morning briefing, alerts, reminders, the CFO desk, push notifications and the AI's replies now work in Malayalam and Arabic as well as English, Hindi and Tamil. Arabic turns the whole layout right to left; charts and amounts stay left to right.
+- **Where:** `i18n.Langs` is the one list of languages (`internal/i18n`). Server sentences are `[en, hi, ta, ml, ar]` (`say(...)`, `i18n.more`); the interface is `static/i18n-ml-ar.js`. Self-hosted Noto Sans Malayalam and Arabic fonts (OFL).
+- **Free answers:** Malayalam and Arabic keywords for the rules tier and the insight finders, so the suggested questions cost nothing (`TestMalayalamArabic`).
+- **Database:** every language CHECK widened to the five languages (end of `schema.sql`).
+- **Also fixed:** the day's highlights now stay at the top of Ask (a folded "Today" bar once a conversation starts). Signing out and switching company now clear the conversation, so the next person on the browser doesn't see it.
+- **Not done:** the WhatsApp bot's menus and buttons (`waCat`) are still English for Malayalam and Arabic users; their answers are in their language. WhatsApp templates must also be approved in `ml` and `ar` before sending outside the 24-hour window.
+- **Before customers:** native-speaker review of all Malayalam and Arabic text (machine-drafted). Decide whether Gulf customers need AED and VAT rather than ₹ and GST: this release translates the interface only.
+- **Demo video:** `scripts/demo-video-mobile.sh` records the phone walk-through in English, switches to Arabic on camera, opens the bill and the bank statement before uploading them, and adds an English voice-over.
+
+
+### 1.24 ✅ UAE companies: dirhams and VAT (8 Dec 2026)
+- **What:** a company's country in Tally (the connector now reads `COUNTRYNAME`) sets its region. For a UAE company the app shows dirhams with Western grouping (AED 1,234,567, chart ticks in K/M), says VAT and TRN instead of GST and GSTIN, and drops the Indian rules (MSME 45 days, the ₹10,000 cash limit).
+- **Tax logic, not just words:** the VAT summary reads the VAT ledgers and dates each quarter's return to the 28th after it; the cash forecast pays VAT quarterly on that day; the month-end checklist checks last quarter's VAT; the bill reader takes UAE VAT invoices (one 5% line, TRN checked as 15 digits); quotes offer 5% or 0%.
+- **How:** `app.companies.region` (IN/AE) from the ingest batch; `books.Region`. Reports still compute in the books' own numbers and say "₹"/"GST"; for a UAE company every JSON response passes through `Region.Localize` (`internal/web/region.go`), and the app's `inr()`/`tick()`/`tr()` format by region. The AI gets the company's currency and tax in its prompt.
+- **Demo:** a second company, Bayan Trading LLC (Dubai), generated by `agentctl seed -profile uae` with the same planted stories in AED; samples in `demo/samples/uae` (`scripts/make-samples-uae.mjs`). The India demo books are unchanged (fingerprint test in `internal/seed`).
+- **Verify on real TallyPrime:** the `COUNTRYNAME` company field, and a UAE-edition Tally's VAT ledger names.
+- **Not done:** financial year is still April to March for every company (UAE companies often use January to December); WhatsApp and the Excel packs still show rupee formatting for UAE companies; UAE corporate tax (9%) isn't modelled.
+
+---
+
+
 ## 2. Organisation memory (a separate product; pitch doc exists)
 
 ✅ **Done:** schema v0.4 in `internal/db/schema.sql`: `app.mem_*` tables under forced row-level security.
@@ -319,7 +351,7 @@ Plan and research: `docs/DEMO-ASK-PLAN.md`. Voice and DigitalOcean hosting: `doc
 - Cost: RouteLLM, FrugalGPT, LLMLingua
 
 **Decisions already made:**
-- Claude is the AI (Opus 5.5 for analysis, Haiku 5.5 for classification and extraction).
+- The AI is configurable per role (`AI_CONFIG`, docs/AI-MODELS.md). The default is Claude: Opus 5.5 for analysis and bills, Haiku 5.5 for classification and extraction.
 - Cost display is optional and **off by default**.
 - Language: replies follow the user's language (Tanglish → Tamil script; Hinglish → Devanagari). Tamil-first launch.
 - Rules and SQL before AI; every write needs a signed maker-checker approval; tenant isolation through forced row-level security.

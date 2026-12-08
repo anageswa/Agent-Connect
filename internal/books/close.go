@@ -74,7 +74,15 @@ func MonthEndClose(ctx context.Context, tx pgx.Tx, company string, monthEnd time
 	if len(g.Months) > 0 {
 		thisMonth = g.Months[0].NetPayable
 	}
-	add(T("cl.gst"), gstBal <= thisMonth+1, T("cl.gst.ok"), T("cl.gst.bad", INR(gstBal), INR(thisMonth)))
+	if RegionOf(ctx, tx, company).India() {
+		add(T("cl.gst"), gstBal <= thisMonth+1, T("cl.gst.ok"), T("cl.gst.bad", INR(gstBal), INR(thisMonth)))
+	} else { // UAE: only this quarter's VAT should be outstanding
+		q, err := QuarterVAT(ctx, tx, company, monthEnd)
+		if err != nil {
+			return nil, err
+		}
+		add(T("cl.vat"), gstBal <= q+1, T("cl.vat.ok"), T("cl.vat.bad", INR(gstBal), INR(q)))
+	}
 
 	ag, err := AgeingReport(ctx, tx, company, monthEnd, false)
 	if err != nil {

@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"agentlayer/internal/books"
+	"agentlayer/internal/i18n"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -119,7 +120,7 @@ func (v *voiceConfig) transcribe(ctx context.Context, audio []byte, ext, lang, p
 	_ = mw.WriteField("model", v.Model)
 	_ = mw.WriteField("response_format", "json")
 	_ = mw.WriteField("temperature", "0")
-	if lang == "en" || lang == "hi" || lang == "ta" {
+	if i18n.Supported(lang) { // Whisper language codes match ours
 		_ = mw.WriteField("language", lang)
 	}
 	if prompt != "" {

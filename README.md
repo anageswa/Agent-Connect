@@ -64,6 +64,7 @@ Both machines must be on the same network; allow incoming connections for `inges
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-...  ./scripts/demo.sh     # key optional; SHOW_COST=1 to show AI cost on answers
+# Other AI providers (OpenAI, OpenRouter, Gemini, a local Ollama...) per role: AI_CONFIG, see docs/AI-MODELS.md
 open http://127.0.0.1:8080                          # rahul@acme.test / demo-owner-pass · priya@acme.test / demo-accountant-pass
 ```
 
@@ -76,8 +77,8 @@ connector verifies the signature against keys pinned on the Tally PC → posts t
 |---|---|---|
 | 0 cache | same question, same data version (`app.answer_cache`) | $0 |
 | 1 rules | keyword + Hinglish intent router → SQL report → template | $0 |
-| 2 classifier | Claude Haiku 5.5 maps unusual phrasing to a known report (structured output) | ~$0.0001 |
-| 3 agent | Claude Opus 5.5 at low effort, read-only tools, cached system prompt + tools, compact tool results, ≤6 steps | cents |
+| 2 classifier | A small model (default Claude Haiku 5.5) maps unusual phrasing to a known report (structured output) | ~$0.0001 |
+| 3 agent | A strong model (default Claude Opus 5.5) at low effort, read-only tools, cached system prompt + tools, compact tool results, ≤6 steps | cents |
 
 Plus: per-tenant monthly budget (agent pauses, rules keep working), usage recorded per call, entry drafting by rules first
 and Haiku (with ledger names as an enum) only when rules can't tell. Cost display is **off** for customers; turn on per tenant
@@ -88,7 +89,7 @@ and Haiku (with ledger names as an enum) only when rules can't tell. Cost displa
 |---|---|---|
 | Reports | P&L, balance sheet, trial balance, cash flow, receivables/payables ageing, GST summary, stock & dead stock, Sales/Purchase/Receipt/Payment registers, day book, ledger statements, expenses, monthly trend; CSV export | All SQL over synced data; TB and BS balance |
 | CFO desk | 13-week cash forecast, what-ifs (late payer, new cost, big order, early-pay discount, stress), working capital (DSO/DPO/DIO), health check, top-3 actions | Deterministic; "Ask AI to explain" |
-| Bills → Tally | Photo/PDF → Claude vision → Purchase voucher with input GST | Arithmetic, GST slab, GSTIN and duplicate checks; files never stored |
+| Bills → Tally | Photo/PDF → vision model (default Claude) → Purchase voucher with input GST | Arithmetic, GST slab, GSTIN and duplicate checks; files never stored |
 | Bank reconciliation | CSV statement parsed in the browser; ±4-day amount matching; missing lines → drafts | PDF/XLSX statements: next |
 | Quotations → sales orders | Quote, print/PDF, convert to Sales Order draft → owner signs → Tally | Sales orders excluded from sales |
 | Packs | MIS (Excel), dunning, month-end close checklist; monthly/weekly schedules | Scheduler is replica-safe |
@@ -110,7 +111,7 @@ Run a self-hosted Langfuse (MIT core) and set these on `cmd/web`:
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | project API keys |
 | `LANGFUSE_CAPTURE_CONTENT` | `1` to include question text. **Off by default**: only model, tokens, cost, latency, tier and opaque ids are sent |
 
-Each question becomes one trace tagged with the tier that answered (cache, rules, classifier, agent), with every Claude call as a child generation. Export is asynchronous and best-effort: Langfuse being slow or down never affects answers.
+Each question becomes one trace tagged with the tier that answered (cache, rules, classifier, agent), with every AI call as a child generation. Export is asynchronous and best-effort: Langfuse being slow or down never affects answers.
 
 ## Tally sync improvements (from tally-database-loader, MIT)
 

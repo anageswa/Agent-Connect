@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"agentlayer/internal/i18n"
 )
 
 type Chart struct {
@@ -159,5 +161,43 @@ func followUps(kind, l string) []string {
 	case "ta":
 		return x[2]
 	}
+	if i := i18n.Index(l); i >= 3 {
+		out := make([]string, len(x[0]))
+		for j, q := range x[0] {
+			out[j] = i18n.Pick(l, StarterQuestion(q)...)
+		}
+		return out
+	}
 	return x[0]
+}
+
+// starters holds the suggested questions in Malayalam and Arabic, keyed by
+// English. The same wording is on the Ask page, and the rules tier recognises it.
+var starters = map[string][2]string{ // ml, ar
+	"What needs my attention today?":                       {"ഇന്ന് എന്തൊക്കെ ശ്രദ്ധിക്കണം?", "ما الذي يحتاج انتباهي اليوم؟"},
+	"Who should I call today?":                             {"ഇന്ന് ആരെയൊക്കെ വിളിക്കണം?", "بمن يجب أن أتصل اليوم؟"},
+	"Who owes us money?":                                   {"ആരൊക്കെ നമുക്ക് പണം തരാനുണ്ട്?", "من يدين لنا بالمال؟"},
+	"Which customers are paying slower?":                   {"ഏതൊക്കെ ഉപഭോക്താക്കളാണ് വൈകി പണം തരുന്നത്?", "أي العملاء يتأخرون في الدفع؟"},
+	"Did I pay anyone twice?":                              {"ആർക്കെങ്കിലും രണ്ടു തവണ പണം കൊടുത്തോ?", "هل دفعت لأحد مرتين؟"},
+	"Is any supplier charging me more?":                    {"ഏതെങ്കിലും സപ്ലയർ വില കൂട്ടിയോ?", "هل رفع أي مورد أسعاره علي؟"},
+	"Can I pay salaries and GST this month?":               {"ഈ മാസം ശമ്പളവും GST-യും കൊടുക്കാൻ കഴിയുമോ?", "هل أستطيع دفع الرواتب وGST هذا الشهر؟"},
+	"Bank balance":                                         {"ബാങ്കിൽ എത്ര പണമുണ്ട്?", "كم الرصيد في البنك؟"},
+	"Why did profit change between September and October?": {"സെപ്റ്റംബറിനും ഒക്ടോബറിനും ഇടയിൽ ലാഭം എന്തുകൊണ്ട് മാറി?", "لماذا تغيّر الربح بين سبتمبر وأكتوبر؟"},
+	"Profit this year":                                     {"ഈ വർഷത്തെ ലാഭം എത്ര?", "كم الربح هذا العام؟"},
+	"What stock isn't moving?":                             {"ഏതൊക്കെ സ്റ്റോക്ക് വിറ്റുപോകുന്നില്ല?", "ما المخزون الذي لا يُباع؟"},
+	"Which supplier bills are over 45 days (MSME)?":        {"45 ദിവസത്തിലധികം പഴക്കമുള്ള സപ്ലയർ ബില്ലുകൾ ഏതൊക്കെ (MSME)?", "ما فواتير الموردين التي تجاوزت 45 يومًا (MSME)؟"},
+	"Cash payments above 10,000":                           {"₹10,000-ൽ കൂടുതലുള്ള പണമായുള്ള പേയ്മെന്റുകൾ", "المدفوعات النقدية فوق 10,000 روبية"},
+	"Top customers":                                        {"പ്രധാന ഉപഭോക്താക്കൾ ആരൊക്കെ?", "من هم أكبر العملاء؟"},
+	"Who do we owe?":                                       {"നമ്മൾ ആർക്കൊക്കെ കൊടുക്കാനുണ്ട്?", "لمن ندين بالمال؟"},
+	"Expenses last month":                                  {"കഴിഞ്ഞ മാസത്തെ ചെലവ് എത്ര?", "كم كانت المصاريف الشهر الماضي؟"},
+}
+
+// StarterQuestion returns q in i18n.Langs order, with Malayalam and Arabic
+// filled in when q is a known suggested question (Hindi and Tamil are left to callers).
+func StarterQuestion(q string) []string {
+	t, ok := starters[q]
+	if !ok {
+		return []string{q}
+	}
+	return []string{q, q, q, t[0], t[1]}
 }

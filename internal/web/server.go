@@ -31,6 +31,7 @@ import (
 	"agentlayer/internal/assistant"
 	"agentlayer/internal/books"
 	"agentlayer/internal/i18n"
+	"agentlayer/internal/llm"
 	"agentlayer/internal/posting"
 	"agentlayer/internal/webpush"
 )
@@ -51,12 +52,13 @@ type Config struct {
 type Server struct {
 	pool          *pgxpool.Pool
 	ai            *assistant.Assistant
-	claude        *assistant.Claude
+	models        *llm.Set // nil = rules-only mode
 	log           *slog.Logger
 	secret        []byte
 	secureCookies bool
 	showCost      bool
 	demoApprovers string
+	regions       regionCache
 	now           func() time.Time
 	loginLimit    *limiter
 	askLimit      *limiter
@@ -69,8 +71,8 @@ type Server struct {
 
 func init() { _ = mime.AddExtensionType(".webmanifest", "application/manifest+json") }
 
-func New(pool *pgxpool.Pool, claude *assistant.Claude, log *slog.Logger, cfg Config) *Server {
-	s := &Server{pool: pool, claude: claude, log: log, secret: cfg.Secret, secureCookies: cfg.SecureCookies,
+func New(pool *pgxpool.Pool, models *llm.Set, log *slog.Logger, cfg Config) *Server {
+	s := &Server{pool: pool, models: models, log: log, secret: cfg.Secret, secureCookies: cfg.SecureCookies,
 		showCost: cfg.ShowCostOverride, demoApprovers: cfg.DemoApproversFile, now: cfg.Now,
 		loginLimit: newLimiter(10, 5), askLimit: newLimiter(40, 20), dataKey: cfg.DataKey, wa: waFromEnv(), push: cfg.Push, voice: voiceFromEnv()}
 	if s.now == nil {
@@ -96,7 +98,7 @@ func (s *Server) scoped(ctx context.Context, tenant string, fn func(pgx.Tx) erro
 }
 
 func (s *Server) assistantFor(tenant string) *assistant.Assistant {
-	return &assistant.Assistant{Claude: s.claude, DB: func(ctx context.Context, fn func(pgx.Tx) error) error { return s.scoped(ctx, tenant, fn) }}
+	return &assistant.Assistant{AI: s.models, DB: func(ctx context.Context, fn func(pgx.Tx) error) error { return s.scoped(ctx, tenant, fn) }}
 }
 
 func (s *Server) today() time.Time {
@@ -188,6 +190,12 @@ func (s *Server) authed(roles string, h func(http.ResponseWriter, *http.Request,
 			limit = maxVoiceBytes + 64<<10
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		if reg := s.regionOf(r.Context(), sess.TenantID, requestCompany(r)); !reg.India() {
+			lw := &localizing{ResponseWriter: w}
+			h(lw, r, sess)
+			lw.finish(reg)
+			return
+		}
 		h(w, r, sess)
 	}
 }
@@ -293,7 +301,7 @@ func (s *Server) settings(ctx context.Context, tx pgx.Tx) settings {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess Session) {
-	out := map[string]any{"name": sess.Name, "role": sess.Role, "user_id": sess.UserID, "ai_enabled": s.claude != nil, "voice": s.voice.mode()}
+	out := map[string]any{"name": sess.Name, "role": sess.Role, "user_id": sess.UserID, "ai_enabled": s.models != nil, "voice": s.voice.mode()}
 	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {
 		cs, err := books.Companies(r.Context(), tx)
 		if err != nil {
@@ -303,10 +311,13 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess Session) 
 			GUID     string `json:"guid"`
 			Name     string `json:"name"`
 			LastSync string `json:"last_sync"`
+			Region   string `json:"region"`   // IN | AE
+			Currency string `json:"currency"` // INR | AED
 		}
 		list := []co{}
 		for _, c := range cs {
-			list = append(list, co{c.GUID, c.Name, c.LastSync.Format(time.RFC3339)})
+			reg := books.RegionByCode(c.Region)
+			list = append(list, co{c.GUID, c.Name, c.LastSync.Format(time.RFC3339), reg.Code, reg.Currency})
 		}
 		out["companies"] = list
 		var devices int
@@ -326,7 +337,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess Session) 
 
 func company(r *http.Request) string { return r.URL.Query().Get("company") }
 
-// uiLang is the interface language the browser sent (en | hi | ta).
+// uiLang is the interface language the browser sent (one of i18n.Langs).
 func uiLang(r *http.Request) string {
 	if l := r.URL.Query().Get("lang"); l != "" {
 		return i18n.Norm(l)
@@ -661,9 +672,13 @@ func (s *Server) handleReminders(w http.ResponseWriter, r *http.Request, sess Se
 		MessageEN string  `json:"message_en"`
 		MessageHI string  `json:"message_hi"`
 		MessageTA string  `json:"message_ta"`
+		MessageML string  `json:"message_ml"`
+		MessageAR string  `json:"message_ar"`
 		LinkEN    string  `json:"link_en"`
 		LinkHI    string  `json:"link_hi"`
 		LinkTA    string  `json:"link_ta"`
+		LinkML    string  `json:"link_ml"`
+		LinkAR    string  `json:"link_ar"`
 		Email     string  `json:"email"`
 	}
 	out := []rem{}
@@ -677,7 +692,8 @@ func (s *Server) handleReminders(w http.ResponseWriter, r *http.Request, sess Se
 			p.Party, name, books.INR(p.Outstanding), p.OldestDays)
 		// Click-to-chat: opens the user's own WhatsApp with the text ready. Nothing is sent automatically.
 		wa := func(m string) string { return "https://wa.me/?text=" + url.QueryEscape(m) }
-		out = append(out, rem{p, overdue, en, hi, ta, wa(en), wa(hi), wa(ta), emails[p.Party]})
+		ml, ar := reminderText("ml", p.Party, name, p.Outstanding, p.OldestDays), reminderText("ar", p.Party, name, p.Outstanding, p.OldestDays)
+		out = append(out, rem{p, overdue, en, hi, ta, ml, ar, wa(en), wa(hi), wa(ta), wa(ml), wa(ar), emails[p.Party]})
 	}
 	jsonOut(w, map[string]any{"as_of": ag.AsOf, "total": ag.Total, "parties": out})
 }

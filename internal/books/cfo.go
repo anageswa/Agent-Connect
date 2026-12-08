@@ -80,6 +80,17 @@ func CashForecast(ctx context.Context, tx pgx.Tx, company string, today time.Tim
 	if err != nil {
 		return f, err
 	}
+	reg := RegionOf(ctx, tx, company)
+	// UAE: VAT for a quarter is paid by the 28th after it. The quarter that has ended is
+	// known; later ones are estimated at three times last month's net VAT.
+	vatFor := func(due time.Time) float64 {
+		q := due.AddDate(0, -1, -27) // a day in the quarter this payment covers
+		if qEnd := time.Date(q.Year(), time.Month((int(q.Month())-1)/3*3+3), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, -1); !qEnd.After(today) {
+			v, _ := QuarterVAT(ctx, tx, company, q)
+			return v
+		}
+		return 3 * gst
+	}
 	dso := math.Min(math.Max(wc.DSO, 7), 120)
 	dpo := math.Min(math.Max(wc.DPO, 7), 120)
 	weeks := make([]Week, 13)
@@ -143,7 +154,13 @@ func CashForecast(ctx context.Context, tx pgx.Tx, company string, today time.Tim
 				weeks[i].Expenses += w.ExtraMonthly
 			}
 		}
-		if d := m.AddDate(0, 0, 19); d.After(today) && gst > 0 { // GSTR-3B due on the 20th
+		if !reg.India() {
+			if d := m.AddDate(0, 0, 27); (m.Month()-1)%3 == 0 && d.After(today) { // Jan, Apr, Jul, Oct 28th
+				if i := weekOf(d); i >= 0 {
+					weeks[i].GST += vatFor(d)
+				}
+			}
+		} else if d := m.AddDate(0, 0, 19); d.After(today) && gst > 0 { // GSTR-3B due on the 20th
 			if i := weekOf(d); i >= 0 {
 				weeks[i].GST += gst
 			}
@@ -171,6 +188,9 @@ func CashForecast(ctx context.Context, tx pgx.Tx, company string, today time.Tim
 	}
 	f.Weeks = weeks
 	f.Assumptions = []string{i18n.T(lang, "asm.dso", dso), i18n.T(lang, "asm.dpo", dpo), i18n.T(lang, "asm.run", INR(sales), INR(purch)), i18n.T(lang, "asm.exp", INR(gst))}
+	if !reg.India() {
+		f.Assumptions[3] = i18n.T(lang, "asm.exp.vat", INR(3*gst))
+	}
 	f.Source = Source{"13-week cash forecast", "open bills, last-12-week run-rates, recurring expenses and GST, from " + f.AsOf, 0}
 	return f, nil
 }

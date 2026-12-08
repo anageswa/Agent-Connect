@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"agentlayer/internal/books"
+	"agentlayer/internal/i18n"
 )
 
 // intent is what both the rule router and the Haiku classifier produce.
@@ -18,7 +19,7 @@ type intent struct {
 	From     *string `json:"from"`
 	To       *string `json:"to"`
 	Party    *string `json:"party"`
-	Language string  `json:"language"` // en | hi (Hindi/Hinglish) | ta (Tamil/Tanglish)
+	Language string  `json:"language"` // en | hi (Hindi/Hinglish) | ta (Tamil/Tanglish) | ml (Malayalam) | ar (Arabic)
 }
 
 var Intents = []string{"position", "receivables", "payables", "sales", "purchases", "top_customers", "top_suppliers",
@@ -42,16 +43,25 @@ var (
 	hinglishWord = regexp.MustCompile(`(?i)\b(kitna|kitne|kya|hai|hain|paisa|mahine|kharcha|munafa|bikri|kaun|kisko|dena|lena|batao|dikhao|aaj|kal|hisaab|abhi|mein|ka|ki|ko)\b`)
 	tanglishWord = regexp.MustCompile(`(?i)\b(evlo|evvalavu|evalavu|enna|irukku|iruku|irukka|panam|kaasu|selavu|laabam|labam|nashtam|virpanai|vikkal|maasam|masam|varusham|inniki|innaikku|indru|nethu|naethu|yaaru|yaar|yaarukku|kanakku|sollu|sollunga|kaattu|kaatunga|kodukkanum|kudukkanum|vaanganum|varanum|namakku|naama|enakku|ungal|mothama|eppadi|yen|indha|intha|pona|koduthen|vandhuchu|vanginen|nyabagam|ninaivootal)\b`)
 	tamilScript  = regexp.MustCompile(`[\x{0B80}-\x{0BFF}]`)
+	malayalam    = regexp.MustCompile(`[\x{0D00}-\x{0D7F}]`)
+	arabicScript = regexp.MustCompile(`[\x{0600}-\x{06FF}\x{0750}-\x{077F}]`)
 	devanagari   = regexp.MustCompile(`[\x{0900}-\x{097F}]`)
 )
 
-// detectLang picks the reply language from the question: Tamil script or
-// Tanglish words -> "ta", Hindi/Hinglish words -> "hi", otherwise "en".
+// detectLang picks the reply language from the question: Malayalam script ->
+// "ml", Arabic script -> "ar", Tamil script or Tanglish words -> "ta",
+// Hindi/Hinglish words -> "hi", otherwise "en".
 // Words shared by both (e.g. "baaki") are deliberately in neither list.
 // DetectLang is the exported form, used by channels such as WhatsApp.
 func DetectLang(q string) string { return detectLang(q) }
 
 func detectLang(q string) string {
+	if malayalam.MatchString(q) {
+		return "ml"
+	}
+	if arabicScript.MatchString(q) {
+		return "ar"
+	}
 	if tamilScript.MatchString(q) {
 		return "ta"
 	}
@@ -75,7 +85,7 @@ var reAnalysis = regexp.MustCompile(`(?i)\b(why|which|compare|compared|compariso
 
 // NeedsAnalysis is true for open-ended questions, or ones that touch several reports.
 func NeedsAnalysis(q string) bool {
-	if reAnalysis.MatchString(q) || reTamilAnalysis.MatchString(q) || reHindiAnalysis.MatchString(q) {
+	if reAnalysis.MatchString(q) || reTamilAnalysis.MatchString(q) || reHindiAnalysis.MatchString(q) || reMalayalamAnalysis.MatchString(q) || reArabicAnalysis.MatchString(q) {
 		return true
 	}
 	n := 0
@@ -89,7 +99,7 @@ func NeedsAnalysis(q string) bool {
 
 func (a *Assistant) rules(ctx context.Context, r Request, q string) (Answer, bool, error) {
 	in := intent{Language: detectLang(q)}
-	if r.Lang == "en" || r.Lang == "hi" || r.Lang == "ta" {
+	if i18n.Supported(r.Lang) {
 		in.Language = r.Lang
 	}
 	if native := nativeIntents(q); native != nil {
@@ -217,6 +227,10 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 				fmt.Sprintf("बैंक और कैश में कुल %s है (%s)। ग्राहकों से %s लेना है और सप्लायर्स को %s देना है।",
 					books.INR(pos.BankAndCash), strings.Join(parts, ", "), books.INR(pos.Receivables), books.INR(pos.Payables)),
 				fmt.Sprintf("வங்கி மற்றும் ரொக்கத்தில் மொத்தம் %s உள்ளது (%s). வாடிக்கையாளர்கள் உங்களுக்கு %s தர வேண்டும்; நீங்கள் சப்ளையர்களுக்கு %s செலுத்த வேண்டும்.",
+					books.INR(pos.BankAndCash), strings.Join(parts, ", "), books.INR(pos.Receivables), books.INR(pos.Payables)),
+				fmt.Sprintf("ബാങ്കിലും കൈയിലുമായി ആകെ %s ഉണ്ട് (%s). ഉപഭോക്താക്കൾ നിങ്ങൾക്ക് %s തരാനുണ്ട്; നിങ്ങൾ സപ്ലയർമാർക്ക് %s കൊടുക്കാനുണ്ട്.",
+					books.INR(pos.BankAndCash), strings.Join(parts, ", "), books.INR(pos.Receivables), books.INR(pos.Payables)),
+				fmt.Sprintf("لديك %s في البنك والصندوق (%s). يدين لك العملاء بـ %s وتدين للموردين بـ %s.",
 					books.INR(pos.BankAndCash), strings.Join(parts, ", "), books.INR(pos.Receivables), books.INR(pos.Payables)))
 			t := &Table{Columns: []string{"Account", "Balance"}, Numeric: []bool{false, true}}
 			for _, b := range pos.Accounts {
@@ -240,23 +254,27 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 				names = append(names, fmt.Sprintf("%s %s", x.Party, books.INR(x.Outstanding)))
 			}
 			if pay {
-				old, oldH, oldT := "nothing is over 90 days old", "90 दिन से पुराना कुछ बकाया नहीं", "90 நாட்களுக்கு மேல் பழைய நிலுவை எதுவும் இல்லை"
+				old, oldH, oldT, oldM, oldA := "nothing is over 90 days old", "90 दिन से पुराना कुछ बकाया नहीं", "90 நாட்களுக்கு மேல் பழைய நிலுவை எதுவும் இல்லை", "90 ദിവസത്തിലധികം പഴയതൊന്നുമില്ല", "لا شيء أقدم من 90 يومًا"
 				if ag.Buckets[3] > 0 {
-					old, oldH, oldT = books.INR(ag.Buckets[3])+" is over 90 days old", books.INR(ag.Buckets[3])+" 90 दिन से ज़्यादा पुराना है", books.INR(ag.Buckets[3])+" 90 நாட்களுக்கு மேல் பழையது"
+					old, oldH, oldT, oldM, oldA = books.INR(ag.Buckets[3])+" is over 90 days old", books.INR(ag.Buckets[3])+" 90 दिन से ज़्यादा पुराना है", books.INR(ag.Buckets[3])+" 90 நாட்களுக்கு மேல் பழையது", books.INR(ag.Buckets[3])+" 90 ദിവസത്തിലധികം പഴയതാണ്", books.INR(ag.Buckets[3])+" أقدم من 90 يومًا"
 				}
 				ans.Text = say(l,
 					fmt.Sprintf("You owe suppliers %s in total; %s. Largest: %s.", books.INR(ag.Total), old, strings.Join(names, ", ")),
 					fmt.Sprintf("सप्लायर्स को कुल %s देना है; %s। सबसे बड़े: %s।", books.INR(ag.Total), oldH, strings.Join(names, ", ")),
-					fmt.Sprintf("சப்ளையர்களுக்கு மொத்தம் %s செலுத்த வேண்டும்; %s. அதிக நிலுவை: %s.", books.INR(ag.Total), oldT, strings.Join(names, ", ")))
+					fmt.Sprintf("சப்ளையர்களுக்கு மொத்தம் %s செலுத்த வேண்டும்; %s. அதிக நிலுவை: %s.", books.INR(ag.Total), oldT, strings.Join(names, ", ")),
+					fmt.Sprintf("സപ്ലയർമാർക്ക് ആകെ %s കൊടുക്കാനുണ്ട്; %s. ഏറ്റവും കൂടുതൽ: %s.", books.INR(ag.Total), oldM, strings.Join(names, ", ")),
+					fmt.Sprintf("تدين للموردين بإجمالي %s؛ %s. الأكبر: %s.", books.INR(ag.Total), oldA, strings.Join(names, ", ")))
 			} else {
-				old, oldH, oldT := "nothing is over 90 days", "90 दिन से पुराना कुछ बकाया नहीं", "90 நாட்களுக்கு மேல் பழைய நிலுவை எதுவும் இல்லை"
+				old, oldH, oldT, oldM, oldA := "nothing is over 90 days", "90 दिन से पुराना कुछ बकाया नहीं", "90 நாட்களுக்கு மேல் பழைய நிலுவை எதுவும் இல்லை", "90 ദിവസത്തിലധികം പഴയതൊന്നുമില്ല", "لا شيء أقدم من 90 يومًا"
 				if ag.Buckets[3] > 0 {
-					old, oldH, oldT = books.INR(ag.Buckets[3])+" is over 90 days", books.INR(ag.Buckets[3])+" 90 दिन से ज़्यादा पुराना है", books.INR(ag.Buckets[3])+" 90 நாட்களுக்கு மேல் பழையது"
+					old, oldH, oldT, oldM, oldA = books.INR(ag.Buckets[3])+" is over 90 days", books.INR(ag.Buckets[3])+" 90 दिन से ज़्यादा पुराना है", books.INR(ag.Buckets[3])+" 90 நாட்களுக்கு மேல் பழையது", books.INR(ag.Buckets[3])+" 90 ദിവസത്തിലധികം പഴയതാണ്", books.INR(ag.Buckets[3])+" أقدم من 90 يومًا"
 				}
 				ans.Text = say(l,
 					fmt.Sprintf("Customers owe you %s; %s and %s is 61–90 days. Largest: %s.", books.INR(ag.Total), old, books.INR(ag.Buckets[2]), strings.Join(names, ", ")),
 					fmt.Sprintf("ग्राहकों से कुल %s लेना बाकी है; %s, और %s 61–90 दिन पुराना है। सबसे बड़े: %s।", books.INR(ag.Total), oldH, books.INR(ag.Buckets[2]), strings.Join(names, ", ")),
-					fmt.Sprintf("வாடிக்கையாளர்களிடமிருந்து மொத்தம் %s வர வேண்டும்; %s, %s 61–90 நாட்கள் பழையது. அதிக நிலுவை: %s.", books.INR(ag.Total), oldT, books.INR(ag.Buckets[2]), strings.Join(names, ", ")))
+					fmt.Sprintf("வாடிக்கையாளர்களிடமிருந்து மொத்தம் %s வர வேண்டும்; %s, %s 61–90 நாட்கள் பழையது. அதிக நிலுவை: %s.", books.INR(ag.Total), oldT, books.INR(ag.Buckets[2]), strings.Join(names, ", ")),
+					fmt.Sprintf("ഉപഭോക്താക്കൾ ആകെ %s തരാനുണ്ട്; %s, %s 61–90 ദിവസം പഴയതാണ്. ഏറ്റവും കൂടുതൽ: %s.", books.INR(ag.Total), oldM, books.INR(ag.Buckets[2]), strings.Join(names, ", ")),
+					fmt.Sprintf("يدين لك العملاء بـ %s؛ %s، و%s عمرها 61–90 يومًا. الأكبر: %s.", books.INR(ag.Total), oldA, books.INR(ag.Buckets[2]), strings.Join(names, ", ")))
 				ans.Actions = []Action{{Label: "Send payment reminders", Kind: "navigate", Value: "reminders"}}
 			}
 			t := &Table{Columns: []string{"Party", "Outstanding", "0–30", "31–60", "61–90", "90+"}, Numeric: []bool{false, true, true, true, true, true}}
@@ -277,19 +295,23 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 			if err != nil {
 				return err
 			}
-			total, what, whatH, whatT := pnl.Sales, "Sales", "बिक्री", "விற்பனை"
+			total, what, whatH, whatT, whatM, whatA := pnl.Sales, "Sales", "बिक्री", "விற்பனை", "വിൽപ്പന", "المبيعات"
 			if supp {
-				total, what, whatH, whatT = pnl.Purchases, "Purchases", "खरीद", "கொள்முதல்"
+				total, what, whatH, whatT, whatM, whatA = pnl.Purchases, "Purchases", "खरीद", "கொள்முதல்", "വാങ്ങൽ", "المشتريات"
 			}
-			lead, leadH, leadT := "", "", ""
+			lead, leadH, leadT, leadM, leadA := "", "", "", "", ""
 			if len(tops) > 0 {
 				lead = fmt.Sprintf(" Largest: %s (%s).", tops[0].Name, books.INR(tops[0].Amount))
 				leadH = fmt.Sprintf(" सबसे ज़्यादा: %s (%s)।", tops[0].Name, books.INR(tops[0].Amount))
 				leadT = fmt.Sprintf(" அதிகம்: %s (%s).", tops[0].Name, books.INR(tops[0].Amount))
+				leadM = fmt.Sprintf(" ഏറ്റവും കൂടുതൽ: %s (%s).", tops[0].Name, books.INR(tops[0].Amount))
+				leadA = fmt.Sprintf(" الأكبر: %s (%s).", tops[0].Name, books.INR(tops[0].Amount))
 			}
 			ans.Text = say(l, fmt.Sprintf("%s for %s: %s.%s", what, p.Label, books.INR(total), lead),
 				fmt.Sprintf("%s (%s): %s।%s", whatH, hiLabel(p.Label), books.INR(total), leadH),
-				fmt.Sprintf("%s (%s): %s.%s", whatT, taLabel(p.Label), books.INR(total), leadT))
+				fmt.Sprintf("%s (%s): %s.%s", whatT, taLabel(p.Label), books.INR(total), leadT),
+				fmt.Sprintf("%s (%s): %s.%s", whatM, mlLabel(p.Label), books.INR(total), leadM),
+				fmt.Sprintf("%s (%s): %s.%s", whatA, arLabel(p.Label), books.INR(total), leadA))
 			if in.Intent == "top_customers" || in.Intent == "top_suppliers" {
 				var ranked []string
 				for i, x := range tops {
@@ -302,13 +324,15 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 				if supp {
 					who = "suppliers by purchases"
 				}
-				whoH, whoT := "ग्राहक (बिक्री के हिसाब से)", "வாடிக்கையாளர்கள் (விற்பனை அடிப்படையில்)"
+				whoH, whoT, whoM, whoA := "ग्राहक (बिक्री के हिसाब से)", "வாடிக்கையாளர்கள் (விற்பனை அடிப்படையில்)", "ഉപഭോക്താക്കൾ (വിൽപ്പന അനുസരിച്ച്)", "العملاء (حسب المبيعات)"
 				if supp {
-					whoH, whoT = "सप्लायर (खरीद के हिसाब से)", "சப்ளையர்கள் (கொள்முதல் அடிப்படையில்)"
+					whoH, whoT, whoM, whoA = "सप्लायर (खरीद के हिसाब से)", "சப்ளையர்கள் (கொள்முதல் அடிப்படையில்)", "സപ്ലയർമാർ (വാങ്ങൽ അനുസരിച്ച്)", "الموردون (حسب المشتريات)"
 				}
 				ans.Text = say(l, fmt.Sprintf("Top %s for %s: %s (total %s).", who, p.Label, strings.Join(ranked, ", "), books.INR(total)),
 					fmt.Sprintf("टॉप %s (%s): %s (कुल %s)।", whoH, hiLabel(p.Label), strings.Join(ranked, ", "), books.INR(total)),
-					fmt.Sprintf("முன்னணி %s (%s): %s (மொத்தம் %s).", whoT, taLabel(p.Label), strings.Join(ranked, ", "), books.INR(total)))
+					fmt.Sprintf("முன்னணி %s (%s): %s (மொத்தம் %s).", whoT, taLabel(p.Label), strings.Join(ranked, ", "), books.INR(total)),
+					fmt.Sprintf("പ്രധാന %s (%s): %s (ആകെ %s).", whoM, mlLabel(p.Label), strings.Join(ranked, ", "), books.INR(total)),
+					fmt.Sprintf("أكبر %s (%s): %s (الإجمالي %s).", whoA, arLabel(p.Label), strings.Join(ranked, ", "), books.INR(total)))
 			}
 			col := "Customer"
 			if supp {
@@ -330,15 +354,19 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 				total += x.Amount
 				t.Rows = append(t.Rows, []string{x.Name, books.INR(x.Amount), fmt.Sprint(x.Count)})
 			}
-			lead, leadH, leadT := "", "", ""
+			lead, leadH, leadT, leadM, leadA := "", "", "", "", ""
 			if len(ex) > 0 {
 				lead = fmt.Sprintf(" Biggest: %s %s.", ex[0].Name, books.INR(ex[0].Amount))
 				leadH = fmt.Sprintf(" सबसे बड़ा: %s %s।", ex[0].Name, books.INR(ex[0].Amount))
 				leadT = fmt.Sprintf(" அதிகபட்சம்: %s %s.", ex[0].Name, books.INR(ex[0].Amount))
+				leadM = fmt.Sprintf(" ഏറ്റവും വലുത്: %s %s.", ex[0].Name, books.INR(ex[0].Amount))
+				leadA = fmt.Sprintf(" الأكبر: %s %s.", ex[0].Name, books.INR(ex[0].Amount))
 			}
 			ans.Text = say(l, fmt.Sprintf("Expenses for %s: %s.%s", p.Label, books.INR(total), lead),
 				fmt.Sprintf("खर्च (%s): %s।%s", hiLabel(p.Label), books.INR(total), leadH),
-				fmt.Sprintf("செலவுகள் (%s): %s.%s", taLabel(p.Label), books.INR(total), leadT))
+				fmt.Sprintf("செலவுகள் (%s): %s.%s", taLabel(p.Label), books.INR(total), leadT),
+				fmt.Sprintf("ചെലവുകൾ (%s): %s.%s", mlLabel(p.Label), books.INR(total), leadM),
+				fmt.Sprintf("المصاريف (%s): %s.%s", arLabel(p.Label), books.INR(total), leadA))
 			ans.Table, ans.Sources = t, []books.Source{src}
 		case "pnl":
 			pnl, err := books.ProfitAndLoss(ctx, tx, r.CompanyGUID, p)
@@ -348,7 +376,9 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 			ans.Text = say(l,
 				fmt.Sprintf("For %s: sales %s, gross profit %s, net profit %s (%.1f%% margin). %s", p.Label, books.INR(pnl.Sales), books.INR(pnl.GrossProfit), books.INR(pnl.NetProfit), pnl.NetMarginPct, pnl.Note),
 				fmt.Sprintf("%s: बिक्री %s, सकल लाभ %s, शुद्ध मुनाफ़ा %s (%.1f%% मार्जिन)। स्टॉक समायोजन और मूल्यह्रास इसमें शामिल नहीं हैं।", hiLabel(p.Label), books.INR(pnl.Sales), books.INR(pnl.GrossProfit), books.INR(pnl.NetProfit), pnl.NetMarginPct),
-				fmt.Sprintf("%s: விற்பனை %s, மொத்த லாபம் %s, நிகர லாபம் %s (%.1f%% லாப விகிதம்). இருப்பு சரிசெய்தல் மற்றும் தேய்மானம் இதில் சேர்க்கப்படவில்லை.", taLabel(p.Label), books.INR(pnl.Sales), books.INR(pnl.GrossProfit), books.INR(pnl.NetProfit), pnl.NetMarginPct))
+				fmt.Sprintf("%s: விற்பனை %s, மொத்த லாபம் %s, நிகர லாபம் %s (%.1f%% லாப விகிதம்). இருப்பு சரிசெய்தல் மற்றும் தேய்மானம் இதில் சேர்க்கப்படவில்லை.", taLabel(p.Label), books.INR(pnl.Sales), books.INR(pnl.GrossProfit), books.INR(pnl.NetProfit), pnl.NetMarginPct),
+				fmt.Sprintf("%s: വിൽപ്പന %s, മൊത്ത ലാഭം %s, അറ്റ ലാഭം %s (%.1f%% മാർജിൻ). സ്റ്റോക്ക് ക്രമീകരണവും തേയ്മാനവും ഇതിൽ ഉൾപ്പെടുത്തിയിട്ടില്ല.", mlLabel(p.Label), books.INR(pnl.Sales), books.INR(pnl.GrossProfit), books.INR(pnl.NetProfit), pnl.NetMarginPct),
+				fmt.Sprintf("%s: المبيعات %s، مجمل الربح %s، صافي الربح %s (هامش %.1f%%). لا يشمل ذلك تسوية المخزون والاستهلاك.", arLabel(p.Label), books.INR(pnl.Sales), books.INR(pnl.GrossProfit), books.INR(pnl.NetProfit), pnl.NetMarginPct))
 			ans.Table = &Table{Columns: []string{"Line", "Amount"}, Numeric: []bool{false, true}, Rows: [][]string{
 				{"Sales", books.INR(pnl.Sales)}, {"Purchases", books.INR(pnl.Purchases)}, {"Direct expenses", books.INR(pnl.DirectExpenses)},
 				{"Gross profit", books.INR(pnl.GrossProfit)}, {"Other income", books.INR(pnl.OtherIncome)},
@@ -369,10 +399,13 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 			}
 			ans.Text = say(l, fmt.Sprintf("%d entries (%s), latest first.", len(rows), src.Detail),
 				fmt.Sprintf("%d एंट्रियाँ (%s), नई पहले।", len(rows), src.Detail),
-				fmt.Sprintf("%d பதிவுகள் (%s), புதியவை முதலில்.", len(rows), src.Detail))
+				fmt.Sprintf("%d பதிவுகள் (%s), புதியவை முதலில்.", len(rows), src.Detail),
+				fmt.Sprintf("%d എൻട്രികൾ (%s), പുതിയവ ആദ്യം.", len(rows), src.Detail),
+				fmt.Sprintf("%d قيود (%s)، الأحدث أولًا.", len(rows), src.Detail))
 			if len(rows) == 15 {
 				ans.Text = say(l, fmt.Sprintf("Latest 15 entries (%s).", src.Detail), fmt.Sprintf("आख़िरी 15 एंट्रियाँ (%s)।", src.Detail),
-					fmt.Sprintf("கடைசி 15 பதிவுகள் (%s).", src.Detail))
+					fmt.Sprintf("கடைசி 15 பதிவுகள் (%s).", src.Detail), fmt.Sprintf("അവസാന 15 എൻട്രികൾ (%s).", src.Detail),
+					fmt.Sprintf("آخر 15 قيدًا (%s).", src.Detail))
 			}
 			ans.Table = voucherTable(rows)
 			ans.Sources = []books.Source{src}
@@ -396,7 +429,9 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 			}
 			ans.Text = say(l, fmt.Sprintf("%s (%s): opening %s, closing %s, %d entries in %s.", st.Ledger, st.Group, dr(st.Opening), dr(st.Closing), len(st.Rows), lp.Label),
 				fmt.Sprintf("%s खाता (%s): शुरुआती बैलेंस %s, अंतिम बैलेंस %s, %s में %d एंट्रियाँ।", st.Ledger, st.Group, dr(st.Opening), dr(st.Closing), hiLabel(lp.Label), len(st.Rows)),
-				fmt.Sprintf("%s கணக்கு (%s): தொடக்க இருப்பு %s, இறுதி இருப்பு %s, %s %d பதிவுகள்.", st.Ledger, st.Group, dr(st.Opening), dr(st.Closing), taLabel(lp.Label), len(st.Rows)))
+				fmt.Sprintf("%s கணக்கு (%s): தொடக்க இருப்பு %s, இறுதி இருப்பு %s, %s %d பதிவுகள்.", st.Ledger, st.Group, dr(st.Opening), dr(st.Closing), taLabel(lp.Label), len(st.Rows)),
+				fmt.Sprintf("%s അക്കൗണ്ട് (%s): ഓപ്പണിംഗ് %s, ക്ലോസിംഗ് %s, %s %d എൻട്രികൾ.", st.Ledger, st.Group, dr(st.Opening), dr(st.Closing), mlLabel(lp.Label), len(st.Rows)),
+				fmt.Sprintf("حساب %s (%s): الرصيد الافتتاحي %s، الختامي %s، %d قيود في %s.", st.Ledger, st.Group, dr(st.Opening), dr(st.Closing), len(st.Rows), arLabel(lp.Label)))
 			t := &Table{Columns: []string{"Date", "Type", "No.", "Debit", "Credit", "Balance"}, Numeric: []bool{false, false, false, true, true, true}}
 			for _, x := range st.Rows {
 				t.Rows = append(t.Rows, []string{x.Date, x.Type, x.Number, blank(x.Debit), blank(x.Credit), dr(x.Balance)})
@@ -405,12 +440,16 @@ func (a *Assistant) runIntent(ctx context.Context, r Request, in intent) (Answer
 		case "reminders":
 			ans.Text = say(l, "Open Reminders to send WhatsApp payment reminders to customers with overdue balances.",
 				"बकाया वाले ग्राहकों को WhatsApp रिमाइंडर भेजने के लिए Reminders पेज खोलें।",
-				"நிலுவை உள்ள வாடிக்கையாளர்களுக்கு WhatsApp நினைவூட்டல் அனுப்ப Reminders பக்கத்தைத் திறக்கவும்.")
+				"நிலுவை உள்ள வாடிக்கையாளர்களுக்கு WhatsApp நினைவூட்டல் அனுப்ப Reminders பக்கத்தைத் திறக்கவும்.",
+				"കുടിശ്ശികയുള്ള ഉപഭോക്താക്കൾക്ക് WhatsApp ഓർമ്മപ്പെടുത്തൽ അയയ്ക്കാൻ Reminders പേജ് തുറക്കുക.",
+				"افتح صفحة Reminders لإرسال تذكيرات الدفع عبر WhatsApp للعملاء المتأخرين.")
 			ans.Actions = []Action{{Label: "Open reminders", Kind: "navigate", Value: "reminders"}}
 		case "draft":
 			ans.Text = say(l, "I can draft that entry for approval. Nothing is posted to Tally until an owner approves it.",
 				"मैं यह एंट्री मंज़ूरी के लिए ड्राफ़्ट कर सकता हूँ। मालिक की मंज़ूरी के बाद ही यह Tally में जाएगी।",
-				"இந்தப் பதிவை ஒப்புதலுக்காக வரைவு செய்யலாம். உரிமையாளர் ஒப்புதல் அளித்த பிறகுதான் Tally-இல் பதிவாகும்.")
+				"இந்தப் பதிவை ஒப்புதலுக்காக வரைவு செய்யலாம். உரிமையாளர் ஒப்புதல் அளித்த பிறகுதான் Tally-இல் பதிவாகும்.",
+				"ഈ എൻട്രി അംഗീകാരത്തിനായി ഡ്രാഫ്റ്റ് ചെയ്യാം. ഉടമ അംഗീകരിക്കുന്നതുവരെ Tally-യിൽ ഒന്നും പോസ്റ്റ് ചെയ്യില്ല.",
+				"يمكنني إعداد هذا القيد للاعتماد. لا يُرحَّل شيء إلى Tally حتى يعتمده المالك.")
 			ans.Actions = []Action{{Label: "Draft this entry", Kind: "draft", Value: r.Question}}
 		default:
 			return errNoMatch
@@ -468,17 +507,112 @@ type nativeIntent struct {
 	re     *regexp.Regexp
 }
 
-var reStatementNative = regexp.MustCompile(`खाता|खाते|लेजर|स्टेटमेंट|हिसाब|கணக்கு|அறிக்கை`)
+var reStatementNative = regexp.MustCompile(`खाता|खाते|लेजर|स्टेटमेंट|हिसाब|கணக்கு|அறிக்கை|സ്റ്റേറ്റ്മെന്റ്|കണക്ക്|ലെഡ്ജർ|كشف حساب|كشف`)
 
-// nativeIntents returns the keyword table for a Devanagari or Tamil-script question.
+// nativeIntents returns the keyword table for a Devanagari, Tamil, Malayalam or Arabic-script question.
 func nativeIntents(q string) []nativeIntent {
 	switch {
 	case devanagari.MatchString(q):
 		return hindiIntents
 	case tamilScript.MatchString(q):
 		return tamilIntents
+	case malayalam.MatchString(q):
+		return malayalamIntents
+	case arabicScript.MatchString(q):
+		return arabicIntents
 	}
 	return nil
+}
+
+// Malayalam-script keywords for the free rules tier.
+var malayalamIntents = []nativeIntent{
+	{"reminders", regexp.MustCompile(`ഓർമ്മപ്പെടുത്ത|ഓർമപ്പെടുത്ത`)},
+	{"top_customers", regexp.MustCompile(`പ്രധാന ഉപഭോക്താ|വലിയ ഉപഭോക്താ`)},
+	{"payables", regexp.MustCompile(`കൊടുക്കാനുണ്ട്|സപ്ലയർ.*(കൊടുക്ക|നൽക)`)},
+	{"receivables", regexp.MustCompile(`തരാനുണ്ട്|കുടിശ്ശിക|കിട്ടാനുള്ള|പിരിക്ക`)},
+	{"pnl", regexp.MustCompile(`ലാഭ|നഷ്ട`)},
+	{"expenses", regexp.MustCompile(`ചെലവ`)},
+	{"purchases", regexp.MustCompile(`വാങ്ങൽ|വാങ്ങിയ|പർച്ചേസ്`)},
+	{"sales", regexp.MustCompile(`വിൽപ്പന|വിൽപന|വിറ്റ`)},
+	{"position", regexp.MustCompile(`ബാങ്ക|പണം|പണമ|ക്യാഷ|കൈയിൽ`)}, // stems: ബാങ്കിൽ = "in the bank"
+}
+
+// Arabic-script keywords for the free rules tier.
+var arabicIntents = []nativeIntent{
+	{"reminders", regexp.MustCompile(`تذكير`)},
+	{"top_customers", regexp.MustCompile(`أكبر العملاء|أهم العملاء`)},
+	{"payables", regexp.MustCompile(`ندين|للموردين|المستحق للموردين|الذمم الدائنة`)},
+	{"receivables", regexp.MustCompile(`يدين لنا|يدينون|مستحقات|الذمم المدينة|المتأخر`)},
+	{"pnl", regexp.MustCompile(`الربح|ربح|أرباح|خسارة`)},
+	{"expenses", regexp.MustCompile(`مصاريف|المصاريف|مصروفات`)},
+	{"purchases", regexp.MustCompile(`مشتريات|المشتريات`)},
+	{"sales", regexp.MustCompile(`مبيعات|المبيعات`)},
+	{"position", regexp.MustCompile(`البنك|بنك|نقد|الرصيد|السيولة`)},
+}
+
+var reMalayalamAnalysis = regexp.MustCompile(`എന്തുകൊണ്ട്|എങ്ങനെ|താരതമ്യ|ഉപദേശ|നിർദ്ദേശ|അപകട`)
+var reArabicAnalysis = regexp.MustCompile(`لماذا|كيف|قارن|مقارنة|نصيحة|اقترح|مخاطر`)
+
+var mlMonths = strings.NewReplacer("January", "ജനുവരി", "February", "ഫെബ്രുവരി", "March", "മാർച്ച്", "April", "ഏപ്രിൽ", "May", "മേയ്",
+	"June", "ജൂൺ", "July", "ജൂലൈ", "August", "ഓഗസ്റ്റ്", "September", "സെപ്റ്റംബർ", "October", "ഒക്ടോബർ", "November", "നവംബർ", "December", "ഡിസംബർ")
+
+// mlLabel renders a period label in Malayalam.
+func mlLabel(l string) string {
+	switch l {
+	case "today":
+		return "ഇന്ന്"
+	case "yesterday":
+		return "ഇന്നലെ"
+	case "this week":
+		return "ഈ ആഴ്ച"
+	case "this month":
+		return "ഈ മാസം"
+	case "this quarter":
+		return "ഈ പാദം"
+	case "last quarter":
+		return "കഴിഞ്ഞ പാദം"
+	case "last 3 months":
+		return "കഴിഞ്ഞ 3 മാസം"
+	case "last 6 months":
+		return "കഴിഞ്ഞ 6 മാസം"
+	case "this year":
+		return "ഈ വർഷം"
+	}
+	if strings.HasPrefix(l, "FY ") {
+		return "സാമ്പത്തിക വർഷം " + strings.NewReplacer(" to date", " ഇതുവരെ").Replace(strings.TrimPrefix(l, "FY "))
+	}
+	return mlMonths.Replace(l)
+}
+
+var arMonths = strings.NewReplacer("January", "يناير", "February", "فبراير", "March", "مارس", "April", "أبريل", "May", "مايو",
+	"June", "يونيو", "July", "يوليو", "August", "أغسطس", "September", "سبتمبر", "October", "أكتوبر", "November", "نوفمبر", "December", "ديسمبر")
+
+// arLabel renders a period label in Arabic.
+func arLabel(l string) string {
+	switch l {
+	case "today":
+		return "اليوم"
+	case "yesterday":
+		return "أمس"
+	case "this week":
+		return "هذا الأسبوع"
+	case "this month":
+		return "هذا الشهر"
+	case "this quarter":
+		return "هذا الربع"
+	case "last quarter":
+		return "الربع الماضي"
+	case "last 3 months":
+		return "آخر 3 أشهر"
+	case "last 6 months":
+		return "آخر 6 أشهر"
+	case "this year":
+		return "هذا العام"
+	}
+	if strings.HasPrefix(l, "FY ") {
+		return "السنة المالية " + strings.NewReplacer(" to date", " حتى الآن").Replace(strings.TrimPrefix(l, "FY "))
+	}
+	return arMonths.Replace(l)
 }
 
 // Devanagari keywords for the free rules tier.
@@ -560,16 +694,9 @@ func taLabel(l string) string {
 	return taMonths.Replace(l)
 }
 
-// say returns the template for the question's language.
-func say(lang, en, hi, ta string) string {
-	switch lang {
-	case "hi":
-		return hi
-	case "ta":
-		return ta
-	}
-	return en
-}
+// say returns the template for the question's language, given in i18n.Langs
+// order (en, hi, ta, ml, ar); a missing language falls back to English.
+func say(lang string, v ...string) string { return i18n.Pick(lang, v...) }
 
 func blank(v float64) string {
 	if v == 0 {
@@ -656,16 +783,18 @@ func (a *Assistant) partyDue(ctx context.Context, tx pgx.Tx, r Request, party, l
 	}
 	ans.Sources = []books.Source{{Report: "Bill-wise outstanding", Detail: party + ", as of " + r.Today.Format("2 Jan 2006"), Vouchers: len(t.Rows)}}
 	if total <= 0.5 {
-		ans.Headline = say(l, party+" has nothing outstanding", party+" का कोई बकाया नहीं", party+" நிலுவை எதுவும் இல்லை")
+		ans.Headline = say(l, party+" has nothing outstanding", party+" का कोई बकाया नहीं", party+" நிலுவை எதுவும் இல்லை", party+" കുടിശ്ശിക ഒന്നുമില്ല", "لا مستحقات على "+party)
 		ans.Status = "good"
 		ans.Text = ans.Headline
 		ans.FollowUps = followUps("party_due", l)
 		return nil
 	}
 	if supplier {
-		ans.Headline = say(l, fmt.Sprintf("You owe %s %s", party, books.INR(total)), fmt.Sprintf("%s को %s देना है", party, books.INR(total)), fmt.Sprintf("%s-க்கு %s தர வேண்டும்", party, books.INR(total)))
+		ans.Headline = say(l, fmt.Sprintf("You owe %s %s", party, books.INR(total)), fmt.Sprintf("%s को %s देना है", party, books.INR(total)), fmt.Sprintf("%s-க்கு %s தர வேண்டும்", party, books.INR(total)),
+			fmt.Sprintf("%s-ന് %s കൊടുക്കാനുണ്ട്", party, books.INR(total)), fmt.Sprintf("تدين لـ %s بمبلغ %s", party, books.INR(total)))
 	} else {
-		ans.Headline = say(l, fmt.Sprintf("%s owes you %s", party, books.INR(total)), fmt.Sprintf("%s से %s लेना है", party, books.INR(total)), fmt.Sprintf("%s உங்களுக்கு %s தர வேண்டும்", party, books.INR(total)))
+		ans.Headline = say(l, fmt.Sprintf("%s owes you %s", party, books.INR(total)), fmt.Sprintf("%s से %s लेना है", party, books.INR(total)), fmt.Sprintf("%s உங்களுக்கு %s தர வேண்டும்", party, books.INR(total)),
+			fmt.Sprintf("%s നിങ്ങൾക്ക് %s തരാനുണ്ട്", party, books.INR(total)), fmt.Sprintf("%s يدين لك بمبلغ %s", party, books.INR(total)))
 	}
 	ans.Status = "good"
 	if overdue > 0 {
@@ -675,17 +804,19 @@ func (a *Assistant) partyDue(ctx context.Context, tx pgx.Tx, r Request, party, l
 		}
 		ans.Points = append(ans.Points, say(l, fmt.Sprintf("%s is past the due date; the oldest bill is %d days late.", books.INR(overdue), maxLate),
 			fmt.Sprintf("%s समय से ऊपर है; सबसे पुराना बिल %d दिन लेट।", books.INR(overdue), maxLate),
-			fmt.Sprintf("%s தவணை கடந்தது; பழைய பில் %d நாள் தாமதம்.", books.INR(overdue), maxLate)))
+			fmt.Sprintf("%s தவணை கடந்தது; பழைய பில் %d நாள் தாமதம்.", books.INR(overdue), maxLate),
+			fmt.Sprintf("%s കാലാവധി കഴിഞ്ഞു; ഏറ്റവും പഴയ ബിൽ %d ദിവസം വൈകി.", books.INR(overdue), maxLate),
+			fmt.Sprintf("%s تجاوزت موعد الاستحقاق؛ أقدم فاتورة متأخرة %d يومًا.", books.INR(overdue), maxLate)))
 	}
 	if !supplier {
 		if ps, err := books.Payers(ctx, tx, r.CompanyGUID, r.Today); err == nil {
 			for _, p := range ps {
 				if p.Party == party && p.LastPaid != "" {
-					ans.Points = append(ans.Points, say(l, "Last paid ", "आख़िरी भुगतान ", "கடைசியாகச் செலுத்தியது ")+paidWhen(l, p)+say(l, ".", "।", "."))
+					ans.Points = append(ans.Points, say(l, "Last paid ", "आख़िरी भुगतान ", "கடைசியாகச் செலுத்தியது ", "അവസാനം പണം തന്നത് ", "آخر دفعة ")+paidWhen(l, p)+say(l, ".", "।", ".", ".", "."))
 				}
 			}
 		}
-		ans.Actions = []Action{{Label: say(l, "Send a reminder", "रिमाइंडर भेजें", "நினைவூட்டல் அனுப்பு"), Kind: "navigate", Value: "reminders"}}
+		ans.Actions = []Action{{Label: say(l, "Send a reminder", "रिमाइंडर भेजें", "நினைவூட்டல் அனுப்பு", "ഓർമ്മപ്പെടുത്തൽ അയയ്ക്കുക", "أرسل تذكيرًا"), Kind: "navigate", Value: "reminders"}}
 	}
 	ans.Table = t
 	ans.Text = joinCard(*ans)

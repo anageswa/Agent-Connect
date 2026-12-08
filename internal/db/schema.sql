@@ -853,3 +853,22 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 CREATE INDEX IF NOT EXISTS notifications_user_recent ON app.notifications (user_id, created_at DESC);
 RESET ROLE;
+
+-- Malayalam and Arabic (Dec 2026): widen every language check to the five supported languages.
+SET ROLE agentlayer_owner;
+ALTER TABLE app.pack_schedules DROP CONSTRAINT IF EXISTS pack_schedules_lang_check;
+ALTER TABLE app.pack_schedules ADD CONSTRAINT pack_schedules_lang_check CHECK (lang IN ('en','hi','ta','ml','ar'));
+ALTER TABLE app.users DROP CONSTRAINT IF EXISTS users_wa_lang_chk;
+ALTER TABLE app.users ADD CONSTRAINT users_wa_lang_chk CHECK (wa_lang IS NULL OR wa_lang IN ('en','hi','ta','ml','ar'));
+ALTER TABLE app.watches DROP CONSTRAINT IF EXISTS watches_lang_check;
+ALTER TABLE app.watches ADD CONSTRAINT watches_lang_check CHECK (lang IN ('en','hi','ta','ml','ar'));
+ALTER TABLE app.push_subs DROP CONSTRAINT IF EXISTS push_subs_lang_check;
+ALTER TABLE app.push_subs ADD CONSTRAINT push_subs_lang_check CHECK (lang IN ('en','hi','ta','ml','ar'));
+RESET ROLE;
+
+-- A company's country (from Tally) decides currency and tax: IN = rupees and GST, AE = dirhams and VAT.
+SET ROLE agentlayer_owner;
+ALTER TABLE app.companies ADD COLUMN IF NOT EXISTS region text NOT NULL DEFAULT 'IN';
+ALTER TABLE app.companies DROP CONSTRAINT IF EXISTS companies_region_check;
+ALTER TABLE app.companies ADD CONSTRAINT companies_region_check CHECK (region IN ('IN','AE'));
+RESET ROLE;

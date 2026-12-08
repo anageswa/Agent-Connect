@@ -54,7 +54,7 @@ const DICT = {
   "Dismiss": ["बंद करें", "மூடு"],
   "Enter the code from your authenticator app.": ["ऑथेंटिकेटर ऐप का कोड डालें।", "அங்கீகார செயலியில் உள்ள குறியீட்டை உள்ளிடவும்."], "Verify": ["सत्यापित करें", "சரிபார்"], "6-digit code": ["6 अंकों का कोड", "6 இலக்க குறியீடு"],
   "Welcome back": ["फिर से स्वागत है", "மீண்டும் வருக"], "Sign in to your company's books.": ["अपनी कंपनी के खातों में साइन इन करें।", "உங்கள் நிறுவனக் கணக்குகளில் உள்நுழையுங்கள்."],
-  "Ask in Tamil, Hindi or English. Every figure comes from your Tally data.": ["तमिल, हिन्दी या अंग्रेज़ी में पूछें। हर आँकड़ा आपके Tally डेटा से आता है।", "தமிழ், இந்தி அல்லது ஆங்கிலத்தில் கேளுங்கள். ஒவ்வொரு எண்ணும் உங்கள் Tally தரவிலிருந்து வருகிறது."],
+  "Ask in English, Hindi, Tamil, Malayalam or Arabic. Every figure comes from your Tally data.": ["हिन्दी, अंग्रेज़ी, तमिल, मलयालम या अरबी में पूछें। हर आँकड़ा आपके Tally डेटा से आता है।", "தமிழ், ஆங்கிலம், இந்தி, மலையாளம் அல்லது அரபியில் கேளுங்கள். ஒவ்வொரு எண்ணும் உங்கள் Tally தரவிலிருந்து வருகிறது."],
   "Nothing reaches Tally until an owner approves and signs it.": ["मालिक की मंज़ूरी और हस्ताक्षर के बिना Tally में कुछ नहीं जाता।", "உரிமையாளர் ஒப்புதல் அளித்து கையொப்பமிடும் வரை எதுவும் Tally-க்குச் செல்லாது."],
   "Each company's data is kept separate and encrypted in transit.": ["हर कंपनी का डेटा अलग रखा जाता है और भेजते समय एन्क्रिप्ट होता है।", "ஒவ்வொரு நிறுவனத்தின் தரவும் தனியாக வைக்கப்பட்டு, அனுப்பும்போது குறியாக்கம் செய்யப்படுகிறது."],
   "Works with TallyPrime": ["TallyPrime के साथ काम करता है", "TallyPrime உடன் இயங்குகிறது"],
@@ -242,14 +242,28 @@ const RULES = [ // dynamic phrases: [regex, [hi, ta] builders]
   [/^Week of (.+)$/, (m, i) => [`${m[1]} वाला हफ़्ता`, `${m[1]} வாரம்`][i]],
 ];
 
-const UI_LANGS = [["en", "English"], ["hi", "हिन्दी"], ["ta", "தமிழ்"]];
-function uiLang() { try { const l = localStorage.getItem("ui-lang"); if (l === "en" || l === "hi" || l === "ta") return l; } catch {} return "ta"; } // Tamil-first
-function setUILang(l) { try { localStorage.setItem("ui-lang", l); localStorage.setItem("lang", l); localStorage.setItem("rem-lang", l); } catch {} document.documentElement.lang = l; }
+const UI_LANGS = [["en", "English"], ["hi", "हिन्दी"], ["ta", "தமிழ்"], ["ml", "മലയാളം"], ["ar", "العربية"]];
+const LANG_IDX = { hi: 0, ta: 1, ml: 2, ar: 3 };
+function uiLang() { try { const l = localStorage.getItem("ui-lang"); if (l === "en" || l in LANG_IDX) return l; } catch {} return "ta"; } // Tamil-first
+function applyDir(l) { document.documentElement.lang = l; document.documentElement.dir = l === "ar" ? "rtl" : "ltr"; }
+function setUILang(l) { try { localStorage.setItem("ui-lang", l); localStorage.setItem("lang", l); localStorage.setItem("rem-lang", l); } catch {} applyDir(l); }
 
-function tr(s) {
-  const i = { hi: 0, ta: 1 }[uiLang()];
+// For a UAE company, rupee and GST wording in the interface becomes AED and VAT
+// (the server does the same for the data it sends).
+function locz(s) {
+  if (!s || typeof isUAE !== "function" || !isUAE()) return s;
+  return s.replace(/\(₹\)/g, "(AED)").replace(/₹\s?/g, "AED ").replace(/\bGSTIN\b/g, "TRN").replace(/\bGSTR-3B\b/g, "VAT return").replace(/\b[CSI]?GST\b/g, "VAT").replace(/روبية/g, "درهم");
+}
+function tr(s) { return locz(tr0(s)); }
+function tr0(s) {
+  const i = LANG_IDX[uiLang()];
   if (i === undefined || !s) return s;
   const t = s.trim();
+  if (i >= 2) { // Malayalam, Arabic: i18n-ml-ar.js
+    if (DICT2[t]) return s.replace(t, DICT2[t][i - 2]);
+    for (const [re, f] of RULES2) { const m = t.match(re); if (m) return s.replace(t, f(m)[i - 2]); }
+    return s;
+  }
   if (DICT[t]) return s.replace(t, DICT[t][i]);
   for (const [re, f] of RULES) { const m = t.match(re); if (m) return s.replace(t, f(m, i)); }
   return s;
@@ -263,7 +277,7 @@ function skipTr(e) {
 }
 const SKIP = new Set(["SCRIPT", "STYLE", "TEXTAREA", "CODE", "OPTION"]);
 function translateTree(root) {
-  if (uiLang() === "en" || !root) return;
+  if ((uiLang() === "en" && !(typeof isUAE === "function" && isUAE())) || !root) return;
   const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
   for (let n = walk.currentNode; n; n = walk.nextNode()) {
     if (n.nodeType === 1) {
@@ -278,4 +292,4 @@ function translateTree(root) {
 // Translate everything the app renders, including content added later (lists, modals).
 new MutationObserver((muts) => { for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) translateTree(n); else if (n.nodeType === 3 && n.parentElement) translateTree(n.parentElement); })
   .observe(document.documentElement, { childList: true, subtree: true });
-document.documentElement.lang = uiLang();
+applyDir(uiLang());

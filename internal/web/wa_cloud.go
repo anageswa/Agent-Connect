@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"agentlayer/internal/i18n"
 )
 
 // WhatsApp Cloud API client (Graph API). Standard library only.
@@ -159,7 +161,7 @@ func (s *Server) waNotify(ctx context.Context, to, lang string, m waOut) error {
 	}
 	text = strings.Join(strings.Fields(text), " ") // template variables can't hold newlines or long runs of spaces
 	code := "en"
-	if lang == "hi" || lang == "ta" {
+	if lang != "en" && i18n.Supported(lang) {
 		code = lang // the template must be approved in each language used
 	}
 	return s.waPost(ctx, map[string]any{"to": to, "type": "template", "template": map[string]any{

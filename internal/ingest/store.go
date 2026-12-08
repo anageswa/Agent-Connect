@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"agentlayer/internal/books"
 	"agentlayer/internal/proto"
 )
 
@@ -54,9 +55,11 @@ func (s *Store) ApplyBatch(ctx context.Context, d Device, b proto.Batch) (proto.
 		return res, err
 	}
 
-	if _, err := tx.Exec(ctx, `INSERT INTO app.companies (tenant_id, guid, name) VALUES ($1, $2, $3)
-		ON CONFLICT (tenant_id, guid) DO UPDATE SET name = EXCLUDED.name, last_sync_at = now()`,
-		d.TenantID, b.CompanyGUID, b.CompanyName); err != nil {
+	// The region follows the country set in Tally; a batch without one (older connector) keeps what's stored.
+	if _, err := tx.Exec(ctx, `INSERT INTO app.companies (tenant_id, guid, name, region) VALUES ($1, $2, $3, $4)
+		ON CONFLICT (tenant_id, guid) DO UPDATE SET name = EXCLUDED.name, last_sync_at = now(),
+			region = CASE WHEN $5 THEN EXCLUDED.region ELSE app.companies.region END`,
+		d.TenantID, b.CompanyGUID, b.CompanyName, books.RegionCode(b.CompanyCountry), b.CompanyCountry != ""); err != nil {
 		return res, fmt.Errorf("upsert company: %w", err)
 	}
 

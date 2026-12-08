@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/jackc/pgx/v5"
 
 	"agentlayer/internal/books"
+	"agentlayer/internal/llm"
 	"agentlayer/internal/posting"
 )
 
@@ -37,7 +37,7 @@ var (
 var monthIdx = map[string]time.Month{"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
 
 // PreviewDraft turns free text into a balanced Payment/Receipt voucher.
-// Rules first ($0); Claude Haiku only when the rules can't tell.
+// Rules first ($0); the small model only when the rules can't tell.
 func (a *Assistant) PreviewDraft(ctx context.Context, r Request, text string) (DraftPreview, error) {
 	var ledgers []books.Ledger
 	if err := a.DB(ctx, func(tx pgx.Tx) error {
@@ -50,7 +50,7 @@ func (a *Assistant) PreviewDraft(ctx context.Context, r Request, text string) (D
 	pv := DraftPreview{Method: "rules", Warnings: []string{}, Errors: []string{}}
 	v, ok := parseDraft(text, ledgers, r.Today)
 	unsure := false
-	if !ok && a.Claude != nil {
+	if !ok && a.AI != nil {
 		cost := &Cost{}
 		av, confident, err := a.extractDraft(ctx, r, text, ledgers, cost)
 		var unknown *unknownPartyError
@@ -216,7 +216,7 @@ func defaultBank(ledgers []books.Ledger, cash bool) (books.Ledger, bool) {
 	return books.Ledger{}, false
 }
 
-// extractDraft asks Claude Haiku to fill a schema whose ledger fields are
+// extractDraft asks the small model to fill a schema whose ledger fields are
 // enums of the company's real ledgers, so it cannot invent an account.
 // The voucher is returned even when the model isn't confident (confident=false),
 // so the person can check a best guess instead of retyping.
@@ -253,19 +253,14 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 		"required":             []string{"type", "amount", "counterparty", "named", "bank", "date", "confident"},
 		"additionalProperties": false,
 	}
-	msg, err := a.Claude.call(ctx, anthropic.BetaMessageNewParams{
-		Model:     a.Claude.Models.Classifier,
-		MaxTokens: 400,
-		System: []anthropic.BetaTextBlockParam{{Text: "Extract one accounting entry (Indian business, Tally) from the user's note. " +
+	msg, err := a.call(ctx, llm.Classifier, llm.Request{
+		MaxTokens: 400, Light: true, Schema: schema, SchemaName: "entry",
+		System: "Extract one accounting entry (Indian business, Tally) from the user's note. " +
 			"Payment = money going out of the bank/cash ledger to the counterparty; Receipt = money coming in. " +
 			"Amounts may use k (thousand), lakh or crore. Set confident=false if the note is ambiguous. " +
 			"The counterparty must be the ledger the note names, not one that merely shares a word with it (an item bought, a city). " +
-			"If the named party is not in the list, answer " + notInLedgers + "; never substitute a different party."}},
-		Thinking: anthropic.BetaThinkingConfigParamUnion{OfDisabled: &anthropic.BetaThinkingConfigDisabledParam{}},
-		OutputConfig: anthropic.BetaOutputConfigParam{Effort: anthropic.BetaOutputConfigEffortLow,
-			Format: anthropic.BetaJSONOutputFormatParam{Schema: schema}},
-		Messages: []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(
-			"Today: " + r.Today.Format("2006-01-02") + "\nNote: " + text))},
+			"If the named party is not in the list, answer " + notInLedgers + "; never substitute a different party.",
+		Messages: []llm.Message{llm.UserText("Today: " + r.Today.Format("2006-01-02") + "\nNote: " + text)},
 	}, cost)
 	if err != nil {
 		return posting.Voucher{}, false, err
@@ -275,7 +270,10 @@ func (a *Assistant) extractDraft(ctx context.Context, r Request, text string, le
 		Amount                                float64
 		Confident                             bool
 	}
-	if err := json.Unmarshal([]byte(textOf(msg)), &out); err != nil {
+	if msg.Refused {
+		return posting.Voucher{}, false, fmt.Errorf("refused")
+	}
+	if err := json.Unmarshal([]byte(llm.JSONText(msg.Text)), &out); err != nil {
 		return posting.Voucher{}, false, err
 	}
 	if out.Amount <= 0 {

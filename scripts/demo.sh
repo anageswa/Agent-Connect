@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One-command end-to-end demo on this Mac:
-#   mock Tally (seeded) <-> connector (mTLS, posting on) <-> ingest -> Postgres (RLS) <- web app (Claude)
+#   mock Tally (seeded) <-> connector (mTLS, posting on) <-> ingest -> Postgres (RLS) <- web app (AI: Claude by default, see docs/AI-MODELS.md)
 # Open http://127.0.0.1:8080 and sign in as rahul@acme.test (owner) or priya@acme.test (accountant).
-# Env: ANTHROPIC_API_KEY (optional: enables Claude), SHOW_COST=1 (optional: show AI cost on answers).
+# Env: ANTHROPIC_API_KEY (optional: enables Claude), AI_CONFIG (optional: other providers per role, docs/AI-MODELS.md), SHOW_COST=1 (optional: show AI cost on answers).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 KEYFILE="$HOME/.agentlayer/anthropic_api_key"
@@ -35,9 +35,12 @@ bin/agentctl pki init -dir "$D/certs" -hosts localhost,127.0.0.1 >/dev/null
 bin/agentctl pki device -dir "$D/certs" -id acme-tally-01 >/dev/null
 bin/agentctl device add -tenant "$TENANT" -id acme-tally-01 -cert "$D/certs/device-acme-tally-01.pem" >/dev/null
 
-bin/mocktally -addr 127.0.0.1:19100 -educational=false -utf16 >"$D/mocktally.log" 2>&1 & PIDS+=($!)
+# Two companies: an Indian one (rupees, GST) and a UAE one (dirhams, 5% VAT). The country set in Tally decides which rules the app uses.
+bin/mocktally -addr 127.0.0.1:19100 -educational=false -utf16 -companies "Agent Demo Pvt Ltd,Bayan Trading LLC" \
+  -company-settings "Bayan Trading LLC=United Arab Emirates" >"$D/mocktally.log" 2>&1 & PIDS+=($!)
 sleep 0.5
 bin/agentctl seed -tally http://127.0.0.1:19100 -company "Agent Demo Pvt Ltd" -from 2026-04-01 -educational=false 2>/dev/null | tail -1
+bin/agentctl seed -tally http://127.0.0.1:19100 -company "Bayan Trading LLC" -profile uae -from 2026-04-01 -educational=false 2>/dev/null | tail -1
 
 bin/ingest -addr 127.0.0.1:18543 -ca "$D/certs/ca.pem" -cert "$D/certs/server.pem" -key "$D/certs/server-key.pem" >"$D/ingest.log" 2>&1 & PIDS+=($!)
 sleep 0.6
@@ -58,6 +61,8 @@ echo
 echo "  Demo running →  http://127.0.0.1:8080"
 echo "  Owner:       rahul@acme.test / demo-owner-pass       (approves & signs entries)"
 echo "  Accountant:  priya@acme.test / demo-accountant-pass  (drafts entries)"
-echo "  Claude:      $([ -n "${ANTHROPIC_API_KEY:-}" ] && echo on || echo 'off (set ANTHROPIC_API_KEY to enable AI analysis)')   Cost display: $([ -n "$COST_FLAG" ] && echo on || echo off)"
+for _ in $(seq 1 20); do grep -qE '"AI enabled"|AI off' "$D/web.log" 2>/dev/null && break; sleep 0.5; done
+echo "  AI:          $(grep -o '"msg":"AI enabled".*' "$D/web.log" | head -1 | sed -E 's/"msg":"AI enabled",//; s/[{}"]//g' || true)$(grep -q '"AI enabled"' "$D/web.log" || echo 'off (set ANTHROPIC_API_KEY, or AI_CONFIG for other providers)')"
+echo "  Cost display: $([ -n "$COST_FLAG" ] && echo on || echo off)"
 echo "  Logs:        $D/{web,ingest,connector,mocktally}.log      Ctrl-C to stop"
 wait

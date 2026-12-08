@@ -65,7 +65,7 @@ func (s *Server) handlePushSubscribe(w http.ResponseWriter, r *http.Request, ses
 		jsonErr(w, 400, "this browser's push service isn't supported")
 		return
 	}
-	if in.Lang != "en" && in.Lang != "hi" {
+	if !i18n.Supported(in.Lang) {
 		in.Lang = "ta"
 	}
 	err := s.scoped(r.Context(), sess.TenantID, func(tx pgx.Tx) error {

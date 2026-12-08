@@ -262,14 +262,18 @@ type GSTSummary struct {
 // GSTSummaryReport reads GST ledgers under Duties & Taxes: credits on sales
 // vouchers are output tax, debits on purchases are input tax credit.
 func GSTSummaryReport(ctx context.Context, tx pgx.Tx, company string, p Period) (GSTSummary, error) {
+	reg := RegionOf(ctx, tx, company)
 	g := GSTSummary{Period: p.String(), Note: "Indicative 3B-style view from ledger balances; filing needs GSTR-2B reconciliation."}
+	if !reg.India() {
+		g.Note = "Indicative view from the VAT ledgers. UAE VAT returns are quarterly, filed with the FTA by the 28th day after the quarter ends."
+	}
 	rows, err := tx.Query(ctx, base+`
 		SELECT date_trunc('month', d)::date m,
 		  COALESCE(sum(amt) FILTER (WHERE root='Sales Accounts'),0),
-		  COALESCE(sum(amt) FILTER (WHERE root='Duties & Taxes' AND ledger ILIKE '%cgst%' AND amt > 0),0),
+		  COALESCE(sum(amt) FILTER (WHERE root='Duties & Taxes' AND (ledger ILIKE '%cgst%' OR ledger ILIKE '%vat%') AND amt > 0),0),
 		  COALESCE(sum(amt) FILTER (WHERE root='Duties & Taxes' AND ledger ILIKE '%sgst%' AND amt > 0),0),
 		  COALESCE(sum(amt) FILTER (WHERE root='Duties & Taxes' AND ledger ILIKE '%igst%' AND amt > 0),0),
-		  COALESCE(-sum(amt) FILTER (WHERE root='Duties & Taxes' AND ledger ILIKE '%cgst%' AND amt < 0),0),
+		  COALESCE(-sum(amt) FILTER (WHERE root='Duties & Taxes' AND (ledger ILIKE '%cgst%' OR ledger ILIKE '%vat%') AND amt < 0),0),
 		  COALESCE(-sum(amt) FILTER (WHERE root='Duties & Taxes' AND ledger ILIKE '%sgst%' AND amt < 0),0),
 		  COALESCE(-sum(amt) FILTER (WHERE root='Duties & Taxes' AND ledger ILIKE '%igst%' AND amt < 0),0)
 		FROM el WHERE d BETWEEN $2 AND $3 AND (vtype ILIKE 'sales%' OR vtype ILIKE 'purchase%' OR vtype ILIKE '%note%')
@@ -287,6 +291,9 @@ func GSTSummaryReport(ctx context.Context, tx pgx.Tx, company string, p Period) 
 		x.Month = m.Format("Jan 2006")
 		x.NetPayable = round(x.OutputCGST + x.OutputSGST + x.OutputIGST - x.InputCGST - x.InputSGST - x.InputIGST)
 		x.DueDate = m.AddDate(0, 1, 19).Format("2 Jan 2006") // GSTR-3B: 20th of the following month
+		if !reg.India() {
+			x.DueDate = VATDue(m).Format("2 Jan 2006")
+		}
 		for _, f := range []*float64{&x.Taxable, &x.OutputCGST, &x.OutputSGST, &x.OutputIGST, &x.InputCGST, &x.InputSGST, &x.InputIGST} {
 			*f = round(*f)
 		}
@@ -487,6 +494,27 @@ func WeeklyRunRate(ctx context.Context, tx pgx.Tx, company string, asOf time.Tim
 }
 
 // LastMonthGST is last full month's net GST payable, used to estimate upcoming payments.
+// VATDue is the UAE VAT return and payment deadline for the quarter holding m:
+// the 28th day of the month after the quarter ends.
+func VATDue(m time.Time) time.Time {
+	qEnd := time.Date(m.Year(), time.Month((int(m.Month())-1)/3*3+3), 1, 0, 0, 0, 0, time.UTC)
+	return qEnd.AddDate(0, 1, 27)
+}
+
+// QuarterVAT is the net VAT for the calendar quarter holding m (0 if refundable).
+func QuarterVAT(ctx context.Context, tx pgx.Tx, company string, m time.Time) (float64, error) {
+	qs := time.Date(m.Year(), time.Month((int(m.Month())-1)/3*3+1), 1, 0, 0, 0, 0, time.UTC)
+	g, err := GSTSummaryReport(ctx, tx, company, Period{From: qs, To: qs.AddDate(0, 3, -1)})
+	if err != nil {
+		return 0, err
+	}
+	net := 0.0
+	for _, x := range g.Months {
+		net += x.NetPayable
+	}
+	return math.Max(round(net), 0), nil
+}
+
 func LastMonthGST(ctx context.Context, tx pgx.Tx, company string, asOf time.Time) (float64, error) {
 	first := time.Date(asOf.Year(), asOf.Month(), 1, 0, 0, 0, 0, time.UTC)
 	g, err := GSTSummaryReport(ctx, tx, company, Period{From: first.AddDate(0, -1, 0), To: first.AddDate(0, 0, -1)})

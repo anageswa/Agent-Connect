@@ -31,6 +31,7 @@ type object struct {
 
 type company struct {
 	Name, GUID, BooksFrom string
+	Country               string
 	objects               []*object
 	byGUID                map[string]*object
 	byName                map[string]*object // TAG|lower(name), masters only
@@ -62,6 +63,25 @@ func New(companyNames []string, booksFrom string) *Server {
 		s.companies[n] = c
 	}
 	return s
+}
+
+func (c *company) countryName() string {
+	if c.Country == "" {
+		return "India"
+	}
+	return c.Country
+}
+
+// SetCompany sets a company's country and books-from date (YYYYMMDD), as in Tally's company settings.
+func (s *Server) SetCompany(name, country, booksFrom string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.companies[name]; c != nil {
+		c.Country = country
+		if booksFrom != "" {
+			c.BooksFrom = booksFrom
+		}
+	}
 }
 
 func leaf(tag, text string) tally.Node {
@@ -185,8 +205,8 @@ func (s *Server) export(root *tally.Node) string {
 					mst = max(mst, o.AlterID)
 				}
 			}
-			fmt.Fprintf(&b, `<COMPANY NAME="%s"><NAME>%s</NAME><GUID TYPE="String">%s</GUID><BOOKSFROM TYPE="Date">%s</BOOKSFROM><ALTMSTID TYPE="Number"> %d</ALTMSTID><ALTVCHID TYPE="Number"> %d</ALTVCHID></COMPANY>`,
-				tally.Esc(c.Name), tally.Esc(c.Name), c.GUID, c.BooksFrom, mst, vch)
+			fmt.Fprintf(&b, `<COMPANY NAME="%s"><NAME>%s</NAME><GUID TYPE="String">%s</GUID><BOOKSFROM TYPE="Date">%s</BOOKSFROM><ALTMSTID TYPE="Number"> %d</ALTMSTID><ALTVCHID TYPE="Number"> %d</ALTVCHID><COUNTRYNAME>%s</COUNTRYNAME></COMPANY>`,
+				tally.Esc(c.Name), tally.Esc(c.Name), c.GUID, c.BooksFrom, mst, vch, tally.Esc(c.countryName()))
 		}
 		b.WriteString(`</COLLECTION></DATA></BODY></ENVELOPE>`)
 		return b.String()

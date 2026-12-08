@@ -19,10 +19,21 @@ function el(tag, attrs, ...kids) {
   return n;
 }
 const $ = (s) => document.querySelector(s);
+// Money follows the company's region (from its country in Tally): rupees with
+// lakh grouping in India, dirhams with Western grouping in the UAE.
+function regionCo() { const c = S.me && (S.me.companies || []).find((x) => x.guid === S.company); return (c && c.region) || "IN"; }
+const isUAE = () => regionCo() === "AE";
 const inrFmt = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
-const inr = (v) => inrFmt.format(Math.round(v || 0));
+const aedFmt = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+const inr = (v) => { v = Math.round(v || 0); return isUAE() ? (v < 0 ? "-AED " : "AED ") + aedFmt.format(Math.abs(v)) : inrFmt.format(v); };
+const taxName = () => (isUAE() ? "VAT" : "GST");
 function lakh(v) {
   const a = Math.abs(v);
+  if (isUAE()) {
+    if (a >= 1e6) return "AED " + (v / 1e6).toFixed(2) + "M";
+    if (a >= 1e4) return "AED " + (v / 1e3).toFixed(0) + "K";
+    return inr(v);
+  }
   if (a >= 1e7) return "₹" + (v / 1e7).toFixed(2) + " Cr";
   if (a >= 1e5) return "₹" + (v / 1e5).toFixed(2) + " L";
   return inr(v);
@@ -40,7 +51,7 @@ const store = {
 };
 
 async function api(path, opts = {}) {
-  const init = { method: opts.method || "GET", credentials: "same-origin", headers: { "X-Requested-With": "agentlayer", "X-UI-Lang": uiLang() } };
+  const init = { method: opts.method || "GET", credentials: "same-origin", headers: { "X-Requested-With": "agentlayer", "X-UI-Lang": uiLang(), "X-Company": S.company || "" } };
   if (opts.body !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
   const r = await fetch(path, init);
   if (r.status === 401 && path !== "/api/login") { S.me = null; render(); throw new Error("please sign in"); }
@@ -122,6 +133,11 @@ function hideTip() { tip().hidden = true; }
 // compact axis ticks: ₹0, ₹5L, ₹12.5L, ₹1.2Cr
 function tick(v) {
   const t = (x) => String(+x.toFixed(1));
+  if (isUAE()) { // AED 0, 250K, 1.5M
+    if (v >= 1e6) return t(v / 1e6) + "M";
+    if (v >= 1e3) return t(v / 1e3) + "K";
+    return String(Math.round(v));
+  }
   if (v >= 1e7) return "₹" + t(v / 1e7) + "Cr";
   if (v >= 1e5) return "₹" + t(v / 1e5) + "L";
   if (v >= 1e3) return "₹" + t(v / 1e3) + "k";
@@ -238,7 +254,7 @@ function loginView() {
       el("div", {},
         el("h2", {}, "Your Tally books, answered."),
         el("ul", {},
-          point("Ask in Tamil, Hindi or English. Every figure comes from your Tally data."),
+          point("Ask in English, Hindi, Tamil, Malayalam or Arabic. Every figure comes from your Tally data."),
           point("Nothing reaches Tally until an owner approves and signs it."),
           point("Each company's data is kept separate and encrypted in transit."))),
       el("div", { class: "foot" }, "Works with TallyPrime")),
@@ -267,7 +283,7 @@ function shell(content) {
         icon(k), el("span", { class: "lbl" }, label), k === "entries" && pending ? el("span", { class: "badge-count" }, pending) : null)]).filter(Boolean));
   // Phones: a bottom tab bar with the four everyday pages, and "More" for the rest.
   const TABS = ["dashboard", "ask", "entries", "reports"];
-  const signOut = async () => { await pushOff().catch(() => {}); await api("/api/logout", { method: "POST" }); S.me = null; S.notes = null; setAppBadge(0); render(); };
+  const signOut = async () => { await pushOff().catch(() => {}); await api("/api/logout", { method: "POST" }); S.me = null; S.notes = null; S.chat = [] /* the next person on this browser must not see this chat */; setAppBadge(0); render(); };
   function openMore() {
     const close = () => bg.remove();
     const bg = el("div", { class: "sheet-bg", onclick: (e) => { if (e.target === bg) close(); } },
@@ -289,7 +305,7 @@ function shell(content) {
       onclick: (e) => { if (S.page === k) { e.preventDefault(); scrollTo({ top: 0, behavior: "smooth" }); } } },
       el("span", { class: "tab-ico" }, icon(k), k === "entries" && pending ? el("span", { class: "badge-count" }, pending) : null), el("span", { class: "lbl" }, label))),
     el("button", { class: TABS.includes(S.page) ? null : "active", onclick: openMore, "aria-haspopup": "dialog" }, el("span", { class: "tab-ico" }, icon("more")), el("span", { class: "lbl" }, "More")));
-  const sel = el("select", { class: S.me.companies.length > 1 ? "co-sel" : "co-sel single", "aria-label": "Company", onchange: (e) => { S.company = e.target.value; store.set("company", S.company); S.dashboard = null; S.ledgers = null; render(); } },
+  const sel = el("select", { class: S.me.companies.length > 1 ? "co-sel" : "co-sel single", "aria-label": "Company", onchange: (e) => { S.company = e.target.value; store.set("company", S.company); S.dashboard = null; S.ledgers = null; S.chat = []; render(); } },
     S.me.companies.map((c) => el("option", { value: c.guid, selected: c.guid === S.company }, c.name)));
   const co = S.me.companies.find((c) => c.guid === S.company);
   return el("div", { class: "shell" },
@@ -454,7 +470,7 @@ async function dashboardView() {
 }
 
 // ---------- ask ----------
-const LANGS = [["en", "English"], ["hi", "हिन्दी"], ["ta", "தமிழ்"]];
+const LANGS = [["en", "English"], ["hi", "हिन्दी"], ["ta", "தமிழ்"], ["ml", "മലയാളം"], ["ar", "العربية"]];
 // Starter questions, grouped by what an owner worries about, in each language.
 const STARTERS = {
   en: [["Today", ["What needs my attention today?", "Who should I call today?"]],
@@ -475,8 +491,21 @@ const STARTERS = {
     ["Can I afford it?", ["இந்த மாசம் சம்பளம், GST கொடுக்க முடியுமா?", "வங்கியில் எவ்வளவு பணம் உள்ளது?"]],
     ["Profit", ["செப்டம்பர், அக்டோபர் இடையே லாபம் ஏன் மாறியது?", "இந்த ஆண்டு லாபம் என்ன?"]],
     ["Stock & tax", ["எந்த சரக்கு விற்காமல் இருக்கு?", "45 நாளுக்கு மேல் உள்ள சப்ளையர் பில்கள் (MSME)?", "₹10,000-க்கு மேல் ரொக்கமாக கொடுத்தவை"]]],
+  // Same wording as the server's starters (internal/assistant/card.go), so the free rules tier answers them.
+  ml: [["Today", ["ഇന്ന് എന്തൊക്കെ ശ്രദ്ധിക്കണം?", "ഇന്ന് ആരെയൊക്കെ വിളിക്കണം?"]],
+    ["Money in", ["ആരൊക്കെ നമുക്ക് പണം തരാനുണ്ട്?", "ഏതൊക്കെ ഉപഭോക്താക്കളാണ് വൈകി പണം തരുന്നത്?"]],
+    ["Money out", ["ആർക്കെങ്കിലും രണ്ടു തവണ പണം കൊടുത്തോ?", "ഏതെങ്കിലും സപ്ലയർ വില കൂട്ടിയോ?"]],
+    ["Can I afford it?", ["ഈ മാസം ശമ്പളവും GST-യും കൊടുക്കാൻ കഴിയുമോ?", "ബാങ്കിൽ എത്ര പണമുണ്ട്?"]],
+    ["Profit", ["സെപ്റ്റംബറിനും ഒക്ടോബറിനും ഇടയിൽ ലാഭം എന്തുകൊണ്ട് മാറി?", "ഈ വർഷത്തെ ലാഭം എത്ര?"]],
+    ["Stock & tax", ["ഏതൊക്കെ സ്റ്റോക്ക് വിറ്റുപോകുന്നില്ല?", "45 ദിവസത്തിലധികം പഴക്കമുള്ള സപ്ലയർ ബില്ലുകൾ ഏതൊക്കെ (MSME)?", "₹10,000-ൽ കൂടുതലുള്ള പണമായുള്ള പേയ്മെന്റുകൾ"]]],
+  ar: [["Today", ["ما الذي يحتاج انتباهي اليوم؟", "بمن يجب أن أتصل اليوم؟"]],
+    ["Money in", ["من يدين لنا بالمال؟", "أي العملاء يتأخرون في الدفع؟"]],
+    ["Money out", ["هل دفعت لأحد مرتين؟", "هل رفع أي مورد أسعاره علي؟"]],
+    ["Can I afford it?", ["هل أستطيع دفع الرواتب وGST هذا الشهر؟", "كم الرصيد في البنك؟"]],
+    ["Profit", ["لماذا تغيّر الربح بين سبتمبر وأكتوبر؟", "كم الربح هذا العام؟"]],
+    ["Stock & tax", ["ما المخزون الذي لا يُباع؟", "ما فواتير الموردين التي تجاوزت 45 يومًا (MSME)؟", "المدفوعات النقدية فوق 10,000 روبية"]]],
 };
-const PLACEHOLDER = { en: "Ask about your books…", hi: "अपने खातों के बारे में पूछें… (हिन्दी या Hinglish)", ta: "உங்கள் கணக்குகள் பற்றிக் கேளுங்கள்… (தமிழ் அல்லது Tanglish)" };
+const PLACEHOLDER = { en: "Ask about your books…", hi: "अपने खातों के बारे में पूछें… (हिन्दी या Hinglish)", ta: "உங்கள் கணக்குகள் பற்றிக் கேளுங்கள்… (தமிழ் அல்லது Tanglish)", ml: "നിങ്ങളുടെ കണക്കുകളെക്കുറിച്ച് ചോദിക്കൂ… (മലയാളം അല്ലെങ്കിൽ Manglish)", ar: "اسأل عن دفاترك…" };
 function lang() { const l = store.get("lang"); return STARTERS[l] ? l : uiLang(); }
 function langSelect() {
   return el("select", { class: "no-tr lang-sel", "aria-label": "Language", onchange: (e) => { setUILang(e.target.value); location.reload(); } },
@@ -635,8 +664,11 @@ function askView() {
   const hero = () => el("div", { class: "hero ask-home" },
     el("h2", {}, "Today"), brief || (brief = briefingView(ask)),
     el("h2", {}, "Ask about your books"), el("p", { class: "muted" }, "Tap a question, speak, or type your own."), starters);
+  // Today's highlights stay at the top of Ask: in full before the first question,
+  // folded into a one-line "Today" bar above the conversation after that.
+  const today = () => el("details", { class: "today-bar" }, el("summary", {}, "Today"), brief || (brief = briefingView(ask)));
   const redraw = () => S.chat.length
-    ? log.replaceChildren(...S.chat.map((m) => m.role === "user" ? el("div", { class: "msg user" }, m.text) : m.pending ? el("div", { class: "msg bot thinking" }, "Looking at your books…") : m.error ? el("div", { class: "msg bot note bad" }, m.error) : answerView(m.answer, ask)))
+    ? log.replaceChildren(today(), ...S.chat.map((m) => m.role === "user" ? el("div", { class: "msg user" }, m.text) : m.pending ? el("div", { class: "msg bot thinking" }, "Looking at your books…") : m.error ? el("div", { class: "msg bot note bad" }, m.error) : answerView(m.answer, ask)))
     : log.replaceChildren(hero());
   const input = el("input", { type: "text", enterkeyhint: "send", autocomplete: "off", placeholder: PLACEHOLDER[lang()], maxlength: 500, "aria-label": "Question" });
   const langTabs = el("div", { class: "tabs", role: "tablist", "aria-label": "Language" }, LANGS.map(([k, label]) =>
@@ -674,7 +706,7 @@ const KIND_LABEL = { bounce: "Bounced cheque", bounce_reverse: "Bounced cheque",
 // asked or drafted straight from speech. On a server with its own speech
 // service the clip is posted there (audio stays on your infrastructure);
 // otherwise the browser's built-in recognition is used.
-const SPEECH_LANG = { en: "en-IN", hi: "hi-IN", ta: "ta-IN" };
+const SPEECH_LANG = { en: "en-IN", hi: "hi-IN", ta: "ta-IN", ml: "ml-IN", ar: "ar-AE" };
 function micButton(target, langOf) {
   const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
   const server = S.me.voice === "server" && navigator.mediaDevices && window.MediaRecorder;
@@ -702,7 +734,7 @@ function micButton(target, langOf) {
       try {
         const fd = new FormData(); fd.append("company", S.company); fd.append("lang", langOf());
         fd.append("audio", new Blob(chunks, { type: (rec.mimeType || type || "audio/webm").split(";")[0] }), "speech");
-        const r = await fetch("/api/voice/transcribe", { method: "POST", body: fd, credentials: "same-origin", headers: { "X-Requested-With": "agentlayer", "X-UI-Lang": uiLang() } });
+        const r = await fetch("/api/voice/transcribe", { method: "POST", body: fd, credentials: "same-origin", headers: { "X-Requested-With": "agentlayer", "X-UI-Lang": uiLang(), "X-Company": S.company || "" } });
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
         if (d.text) { put(d.text, target.value.trim()); say("Check the text, then send."); target.focus(); } else say("Didn't catch that. Try again, a little closer to the phone.");
@@ -1084,7 +1116,7 @@ async function entriesView() {
     const fd = new FormData(); fd.append("company", S.company); for (const f of billInput.files) fd.append("files", f);
     billOut.replaceChildren(el("p", { class: "muted" }, "Reading " + billInput.files.length + " bill(s)…"));
     try {
-      const r = await fetch("/api/bills/extract", { method: "POST", body: fd, credentials: "same-origin", headers: { "X-Requested-With": "agentlayer" } });
+      const r = await fetch("/api/bills/extract", { method: "POST", body: fd, credentials: "same-origin", headers: { "X-Requested-With": "agentlayer", "X-Company": S.company || "" } });
       const res = await r.json(); if (!r.ok) throw new Error(res.error || "upload failed");
       billOut.replaceChildren(...res.map((pv) => {
         const x = pv.extract, kids = [el("div", { class: "row" }, el("b", {}, pv.file), x ? el("span", { class: "muted small" }, `${x.vendor_name} · Inv ${x.invoice_number} · ${x.invoice_date} · total ${inr(x.total)}`) : null,
@@ -1142,8 +1174,8 @@ function alertModal(msg) {
 async function remindersView() {
   const d = await api("/api/reminders?" + q({ company: S.company }));
   let rl = store.get("rem-lang") || lang();
-  const msg = (p) => (rl === "hi" ? p.message_hi : rl === "ta" ? p.message_ta : p.message_en);
-  const link = (p) => (rl === "hi" ? p.link_hi : rl === "ta" ? p.link_ta : p.link_en);
+  const msg = (p) => p["message_" + rl] || p.message_en;
+  const link = (p) => p["link_" + rl] || p.link_en;
   const preview = el("p", {});
   const shares = {};
   const body = el("div", {});
@@ -1235,7 +1267,7 @@ async function bankrecView() {
       out.replaceChildren(el("p", { class: "muted" }, `Matching ${lines.length} statement lines…`));
       const r = await api("/api/bankrec/match", { method: "POST", body: { company: S.company, bank: bankSel.value, lines } });
       const draft = (t) => { S.draftText = t; location.hash = "#/entries"; };
-      const day = (d) => d ? new Date(d + "T00:00:00").toLocaleDateString(uiLang() === "en" ? "en-IN" : uiLang() + "-IN", { day: "numeric", month: "short" }) : "";
+      const day = (d) => d ? new Date(d + "T00:00:00").toLocaleDateString(uiLang() === "en" ? "en-IN" : uiLang() === "ar" ? "ar-u-nu-latn" : uiLang() + "-IN", { day: "numeric", month: "short" }) : "";
       const decide = r.only_in_statement.filter((u) => ["bounce", "duplicate", "unknown_in"].includes(u.kind)).length;
       const what = (u) => {
         const v = { party: u.party || "?", amount: inr(Math.abs(u.line.amount)), date: day(u.related) };
@@ -1277,7 +1309,7 @@ async function quotesView() {
   const items = await api("/api/items?" + q({ company: S.company }));
   const customers = S.ledgers.filter((l) => l.group === "Sundry Debtors");
   const party = el("select", { "aria-label": "Customer" }, customers.map((c) => el("option", { value: c.name }, c.name)));
-  const gst = el("select", { "aria-label": "GST" }, [18, 12, 5, 28, 0].map((g) => el("option", { value: g }, g + "% GST")));
+  const gst = el("select", { "aria-label": "GST" }, (isUAE() ? [5, 0] : [18, 12, 5, 28, 0]).map((g) => el("option", { value: g }, g + "% " + taxName())));
   const lines = []; const body = el("tbody", {}); const totals = el("p", {});
   const addLine = () => {
     const it = el("select", {}, items.map((i) => el("option", { value: i.name }, `${i.name} (stock ${i.stock})`)));

@@ -19,7 +19,10 @@ import (
 	"agentlayer/internal/tally"
 )
 
-type Ledger struct{ Name, Parent, Email string }
+type Ledger struct {
+	Name, Parent, Email string
+	Opening             float64 `json:"-"` // Tally sign: negative = debit; 0 = none
+}
 
 // Entry follows Tally's sign convention: negative amount = debit.
 type Entry struct {
@@ -60,33 +63,36 @@ type Plan struct {
 	Vouchers []Voucher
 }
 
-const (
-	Bank      = "HDFC Bank Current A/c"
-	Sales     = "Sales - Domestic"
-	Purchases = "Purchases - Raw Material"
-	CGSTOut   = "Output CGST 9%"
-	SGSTOut   = "Output SGST 9%"
-	CGSTIn    = "Input CGST 9%"
-	SGSTIn    = "Input SGST 9%"
-	Capital   = "Owner's Capital"
-	Cash      = "Cash"
-	Freight   = "Freight Inward"
-	BankChg   = "Bank Charges"
-	Repairs   = "Repairs & Maintenance"
-	Suspense  = "Suspense A/c"
-)
+// Profile is a demo company's country: its ledgers, parties, amounts and tax.
+// The planted "stories" (a bounced cheque, a double payment, a price rise...)
+// are the same everywhere; only the names and amounts change.
+type Profile struct {
+	Bank, Sales, Purchases, Capital, Cash, Freight, BankChg, Repairs, Suspense string
+	TaxOut, TaxIn                                                              []string // output and input tax ledgers, one per rate component
+	TaxRate                                                                    float64  // per ledger: 0.09 (CGST, SGST) or 0.05 (VAT)
+	Customers, Suppliers, Expenses                                             []string
+	Items                                                                      []StockItem
+	ItemSupplier                                                               map[string]string
+	Scale                                                                      float64 // amounts relative to the India demo (1 = rupees as written)
+	Rent, Salaries                                                             float64 // monthly, in local currency
+	Quarterly                                                                  bool    // tax paid quarterly (UAE VAT) rather than monthly (GST)
+	Electricity                                                                string  // expense ledger for the power bill
+	Transfer, TransferIn                                                       string  // narration for outgoing and incoming bank transfers
+	BigCustomer, SlowCustomer, StandInCustomer                                 string  // biggest customer; the one who bounces a cheque and stops paying; who pays instead
+	FreightSupplier, TwiceSupplier, PriceSupplier, StandInSupplier             string  // unpaid freight; paid twice; raises prices; who is paid instead
+	FreightTrip, CashFreightTrip, TaxName                                      string
+}
 
-// Who each item is usually bought from, so supplier price trends are visible.
-var itemSupplier = map[string]string{"Steel Brackets 40mm": "Bharat Steel Supplies", "PVC Conduit 25mm": "Sai Raw Materials",
-	"Copper Wire 2.5sqmm (90m)": "Sai Raw Materials", "Industrial Adhesive 5L": "Lakshmi Chemicals", "Corrugated Box 18x12": "Ganesh Packaging",
-	"Hydraulic Pump HP-200": "Bharat Steel Supplies", "Cast Iron Valve 2in": "Bharat Steel Supplies"}
-
-var (
-	Customers = []string{"Sharma Traders", "Gupta Electricals", "Patel Textiles", "Reddy Agro Foods",
-		"Iyer & Sons", "Khan Hardware", "Mehta Pharma Distributors", "Singh Auto Parts"}
-	Suppliers = []string{"Bharat Steel Supplies", "Ganesh Packaging", "Lakshmi Chemicals", "Om Logistics", "Sai Raw Materials"}
-	Expenses  = []string{"Office Rent", "Electricity Charges", "Salaries & Wages", "Telephone & Internet"}
-	Items     = []StockItem{
+// India is the original demo company: Chennai, rupees, 18% GST split CGST + SGST.
+var India = Profile{
+	Bank: "HDFC Bank Current A/c", Sales: "Sales - Domestic", Purchases: "Purchases - Raw Material", Capital: "Owner's Capital", Cash: "Cash",
+	Freight: "Freight Inward", BankChg: "Bank Charges", Repairs: "Repairs & Maintenance", Suspense: "Suspense A/c",
+	TaxOut: []string{"Output CGST 9%", "Output SGST 9%"}, TaxIn: []string{"Input CGST 9%", "Input SGST 9%"}, TaxRate: 0.09,
+	Customers: []string{"Sharma Traders", "Gupta Electricals", "Patel Textiles", "Reddy Agro Foods",
+		"Iyer & Sons", "Khan Hardware", "Mehta Pharma Distributors", "Singh Auto Parts"},
+	Suppliers: []string{"Bharat Steel Supplies", "Ganesh Packaging", "Lakshmi Chemicals", "Om Logistics", "Sai Raw Materials"},
+	Expenses:  []string{"Office Rent", "Electricity Charges", "Salaries & Wages", "Telephone & Internet"},
+	Items: []StockItem{
 		{"Steel Brackets 40mm", "Hardware", 400, 180, 120},
 		{"PVC Conduit 25mm", "Electrical", 800, 95, 60},
 		{"Copper Wire 2.5sqmm (90m)", "Electrical", 150, 2400, 1750},
@@ -94,7 +100,53 @@ var (
 		{"Corrugated Box 18x12", "Packaging", 2000, 32, 19},
 		{"Hydraulic Pump HP-200", "Machinery", 12, 38500, 29000}, // slow mover
 		{"Cast Iron Valve 2in", "Machinery", 60, 2600, 1900},     // never sold: dead stock
-	}
+	},
+	// Who each item is usually bought from, so supplier price trends are visible.
+	ItemSupplier: map[string]string{"Steel Brackets 40mm": "Bharat Steel Supplies", "PVC Conduit 25mm": "Sai Raw Materials",
+		"Copper Wire 2.5sqmm (90m)": "Sai Raw Materials", "Industrial Adhesive 5L": "Lakshmi Chemicals", "Corrugated Box 18x12": "Ganesh Packaging",
+		"Hydraulic Pump HP-200": "Bharat Steel Supplies", "Cast Iron Valve 2in": "Bharat Steel Supplies"},
+	Scale: 1, Rent: 45000, Salaries: 320000, Electricity: "Electricity Charges", Transfer: "RTGS", TransferIn: "NEFT",
+	BigCustomer: "Gupta Electricals", SlowCustomer: "Iyer & Sons", StandInCustomer: "Reddy Agro Foods",
+	FreightSupplier: "Om Logistics", TwiceSupplier: "Ganesh Packaging", PriceSupplier: "Lakshmi Chemicals", StandInSupplier: "Sai Raw Materials",
+	FreightTrip: "Chennai - Coimbatore", CashFreightTrip: "Hosur", TaxName: "GST",
+}
+
+// UAE is a Dubai trading company: dirhams, 5% VAT in one ledger, VAT returns
+// filed quarterly. All names are fictitious.
+var UAE = Profile{
+	Bank: "Emirates NBD Current A/c", Sales: "Sales - Local", Purchases: "Purchases - Trading Goods", Capital: "Owner's Capital", Cash: "Cash",
+	Freight: "Freight Inward", BankChg: "Bank Charges", Repairs: "Repairs & Maintenance", Suspense: "Suspense A/c",
+	TaxOut: []string{"Output VAT 5%"}, TaxIn: []string{"Input VAT 5%"}, TaxRate: 0.05,
+	Customers: []string{"Falcon Building Systems", "Marina Electromech", "Corniche Interiors", "Oasis Facilities Management",
+		"Palm Engineering Works", "Jebel Steel Fabrication", "Saif Al Hamad Trading", "Creek Auto Parts"},
+	Suppliers: []string{"Gulf Steel Supplies", "Desert Rose Packaging", "Al Waha Chemicals", "Khaleej Logistics", "Al Reem Raw Materials"},
+	Expenses:  []string{"Office Rent", "DEWA Charges", "Salaries & Wages", "Telephone & Internet"},
+	Items: []StockItem{
+		{"Steel Brackets 40mm", "Hardware", 400, 18, 12},
+		{"PVC Conduit 25mm", "Electrical", 800, 9.5, 6},
+		{"Copper Wire 2.5sqmm (90m)", "Electrical", 150, 240, 175},
+		{"Industrial Adhesive 5L", "Chemicals", 120, 145, 98},
+		{"Corrugated Box 18x12", "Packaging", 2000, 3.2, 1.9},
+		{"Hydraulic Pump HP-200", "Machinery", 12, 3850, 2900},
+		{"Cast Iron Valve 2in", "Machinery", 60, 260, 190},
+	},
+	ItemSupplier: map[string]string{"Steel Brackets 40mm": "Gulf Steel Supplies", "PVC Conduit 25mm": "Al Reem Raw Materials",
+		"Copper Wire 2.5sqmm (90m)": "Al Reem Raw Materials", "Industrial Adhesive 5L": "Al Waha Chemicals", "Corrugated Box 18x12": "Desert Rose Packaging",
+		"Hydraulic Pump HP-200": "Gulf Steel Supplies", "Cast Iron Valve 2in": "Gulf Steel Supplies"},
+	Scale: 0.1, Rent: 5000, Salaries: 28000, Quarterly: true, Electricity: "DEWA Charges", Transfer: "bank transfer", TransferIn: "bank transfer",
+	BigCustomer: "Falcon Building Systems", SlowCustomer: "Corniche Interiors", StandInCustomer: "Oasis Facilities Management",
+	FreightSupplier: "Khaleej Logistics", TwiceSupplier: "Desert Rose Packaging", PriceSupplier: "Al Waha Chemicals", StandInSupplier: "Al Reem Raw Materials",
+	FreightTrip: "Jebel Ali - Abu Dhabi", CashFreightTrip: "Sharjah", TaxName: "VAT",
+}
+
+// Profiles by the name agentctl seed -profile takes.
+var Profiles = map[string]Profile{"india": India, "uae": UAE}
+
+// The India profile's names, kept for callers that refer to them directly.
+var (
+	Bank, Sales, Purchases = India.Bank, India.Sales, India.Purchases
+	Customers, Suppliers   = India.Customers, India.Suppliers
+	Expenses, Items        = India.Expenses, India.Items
 )
 
 func email(name string) string {
@@ -102,50 +154,95 @@ func email(name string) string {
 	return "accounts@" + n + ".example"
 }
 
-// Generate builds a deterministic plan between from and to (inclusive).
-// educational=true keeps dates on the 1st, 2nd and 31st (TallyPrime
-// Educational Mode). inventory=true adds stock items and item lines.
+// Generate builds the India demo plan; see GenerateFor.
 func Generate(from, to time.Time, educational bool, perDay int, seed int64, inventory bool) Plan {
+	return GenerateFor(India, from, to, educational, perDay, seed, inventory)
+}
+
+// GenerateFor builds a deterministic plan for a country profile between from
+// and to (inclusive). educational=true keeps dates on the 1st, 2nd and 31st
+// (TallyPrime Educational Mode). inventory=true adds stock items and item lines.
+func GenerateFor(pf Profile, from, to time.Time, educational bool, perDay int, seed int64, inventory bool) Plan {
 	r := rand.New(rand.NewSource(seed))
 	var p Plan
-	for _, c := range Customers {
-		p.Ledgers = append(p.Ledgers, Ledger{c, "Sundry Debtors", email(c)})
+	for _, c := range pf.Customers {
+		p.Ledgers = append(p.Ledgers, Ledger{c, "Sundry Debtors", email(c), 0})
 	}
-	for _, s := range Suppliers {
-		p.Ledgers = append(p.Ledgers, Ledger{s, "Sundry Creditors", email(s)})
+	for _, s := range pf.Suppliers {
+		p.Ledgers = append(p.Ledgers, Ledger{s, "Sundry Creditors", email(s), 0})
 	}
-	for _, e := range Expenses {
-		p.Ledgers = append(p.Ledgers, Ledger{e, "Indirect Expenses", ""})
+	for _, e := range pf.Expenses {
+		p.Ledgers = append(p.Ledgers, Ledger{e, "Indirect Expenses", "", 0})
 	}
-	p.Ledgers = append(p.Ledgers, Ledger{Bank, "Bank Accounts", ""}, Ledger{Sales, "Sales Accounts", ""}, Ledger{Purchases, "Purchase Accounts", ""},
-		Ledger{CGSTOut, "Duties & Taxes", ""}, Ledger{SGSTOut, "Duties & Taxes", ""}, Ledger{CGSTIn, "Duties & Taxes", ""}, Ledger{SGSTIn, "Duties & Taxes", ""},
-		Ledger{Capital, "Capital Account", ""}, Ledger{Freight, "Direct Expenses", ""}, // "Cash" is built into Tally
-		Ledger{BankChg, "Indirect Expenses", ""}, Ledger{Repairs, "Indirect Expenses", ""}, Ledger{Suspense, "Suspense A/c", ""})
+	// Opening balances tally: capital = opening bank (₹25 lakh, or AED 250,000) + opening stock at cost.
+	openBank, stockValue := 2500000*pf.Scale, 0.0
+	for _, it := range pf.Items {
+		stockValue += it.OpeningQty * it.BuyPrice
+	}
+	p.Ledgers = append(p.Ledgers, Ledger{pf.Bank, "Bank Accounts", "", -openBank}, Ledger{pf.Sales, "Sales Accounts", "", 0}, Ledger{pf.Purchases, "Purchase Accounts", "", 0})
+	for _, t := range append(append([]string{}, pf.TaxOut...), pf.TaxIn...) {
+		p.Ledgers = append(p.Ledgers, Ledger{t, "Duties & Taxes", "", 0})
+	}
+	p.Ledgers = append(p.Ledgers, Ledger{pf.Capital, "Capital Account", "", openBank + stockValue}, Ledger{pf.Freight, "Direct Expenses", "", 0}, // "Cash" is built into Tally
+		Ledger{pf.BankChg, "Indirect Expenses", "", 0}, Ledger{pf.Repairs, "Indirect Expenses", "", 0}, Ledger{pf.Suspense, "Suspense A/c", "", 0})
 	if inventory {
-		p.Items = Items
+		p.Items = pf.Items
 	}
 	if perDay < 1 {
 		perDay = 1
 	}
+	Bank, Cash, Freight, BankChg, Repairs := pf.Bank, pf.Cash, pf.Freight, pf.BankChg, pf.Repairs
+	Customers, Suppliers := pf.Customers, pf.Suppliers
 	num := map[string]int{}
 	next := func(t string) string { num[t]++; return fmt.Sprintf("%s/%04d", t[:3], num[t]) }
 	r100 := func(v float64) float64 { return math.Round(v/100) * 100 }
-	gst := func(v float64) float64 { return math.Round(v*0.09*100) / 100 }
+	// amt scales a rupee amount from the India demo into this profile's currency.
+	amt := func(v float64) float64 {
+		if pf.Scale == 1 {
+			return v
+		}
+		return math.Round(v*pf.Scale/10) * 10
+	}
+	rnd := func(v float64) float64 { // a rounded random ticket size
+		if pf.Scale == 1 {
+			return r100(v)
+		}
+		return amt(v)
+	}
+	tax := func(v float64) float64 { return math.Round(v*pf.TaxRate*100) / 100 }
+	// taxEntries returns the tax lines on v and v plus tax, added in ledger order
+	// (the order matters for floating-point totals).
+	taxEntries := func(ledgers []string, v float64, sign float64) ([]Entry, float64) {
+		var es []Entry
+		total := v
+		for _, l := range ledgers {
+			t := tax(v)
+			es = append(es, Entry{l, sign * t})
+			total += t
+		}
+		return es, total
+	}
 
-	saleable := Items[:6] // the last item is never sold
+	saleable := pf.Items[:6] // the last item is never sold
 	stock := map[string]float64{}
-	for _, it := range Items {
+	for _, it := range pf.Items {
 		stock[it.Name] = it.OpeningQty
 	}
-	type gstAcc struct{ outC, outS, inC, inS float64 }
-	gstBy := map[string]*gstAcc{}    // by YYYYMM
-	openRefs := map[string][]*Bill{} // party -> bills not yet fully settled
-	acc := func(t time.Time) *gstAcc {
-		k := t.Format("200601")
-		if gstBy[k] == nil {
-			gstBy[k] = &gstAcc{}
+	type taxAcc struct{ out, in []float64 } // per ledger, in TaxOut / TaxIn order
+	taxBy := map[string]*taxAcc{}           // by period: YYYYMM, or YYYY-Qn when quarterly
+	openRefs := map[string][]*Bill{}        // party -> bills not yet fully settled
+	period := func(t time.Time) string {
+		if pf.Quarterly {
+			return fmt.Sprintf("%d-Q%d", t.Year(), (int(t.Month())-1)/3+1)
 		}
-		return gstBy[k]
+		return t.Format("200601")
+	}
+	acc := func(t time.Time) *taxAcc {
+		k := period(t)
+		if taxBy[k] == nil {
+			taxBy[k] = &taxAcc{out: make([]float64, len(pf.TaxOut)), in: make([]float64, len(pf.TaxIn))}
+		}
+		return taxBy[k]
 	}
 	// Stories for the demo to find, dated relative to the last day so they stay
 	// current (full mode only; Educational Mode keeps its fixed dates). None of
@@ -153,29 +250,34 @@ func Generate(from, to time.Time, educational bool, perDay int, seed int64, inve
 	stories := !educational
 	ago := func(n int) time.Time { return to.AddDate(0, 0, -n) }
 	thisMonth := time.Date(to.Year(), to.Month(), 1, 0, 0, 0, 0, time.UTC)
-	priceUp := thisMonth.AddDate(0, -2, 0) // Lakshmi Chemicals' adhesive goes up 8% from here
-	powerUp := thisMonth.AddDate(0, -2, 0) // a new furnace: electricity more than doubles
-	iyerSlow, omUnpaid := ago(75), ago(55) // Iyer & Sons stops paying; Om Logistics isn't paid
-	planted := map[string][]Voucher{}      // YYYYMMDD -> vouchers
+	priceUp := thisMonth.AddDate(0, -2, 0)      // the adhesive supplier puts prices up 8% from here
+	powerUp := thisMonth.AddDate(0, -2, 0)      // a new furnace: electricity more than doubles
+	slowFrom, freightUnpaid := ago(75), ago(55) // the slow customer stops paying; the freight bill isn't paid
+	planted := map[string][]Voucher{}           // YYYYMMDD -> vouchers
 	plant := func(t time.Time, v Voucher) {
 		if stories && !t.Before(from) && !t.After(to) {
 			planted[t.Format("20060102")] = append(planted[t.Format("20060102")], v)
 		}
 	}
-	plant(ago(52), Voucher{Type: "Purchase", Party: "Om Logistics", Narration: "Freight bill OL/TN/7320 (Chennai - Coimbatore, 3 trips)",
-		Entries: []Entry{{Freight, -20000}, {CGSTIn, -1800}, {SGSTIn, -1800}, {"Om Logistics", 23600}}})
-	plant(ago(20), Voucher{Type: "Payment", Narration: "Cash withdrawn for petty expenses", Entries: []Entry{{Cash, -50000}, {Bank, 50000}}})
-	plant(ago(18), Voucher{Type: "Payment", Narration: "Cash paid for urgent freight to Hosur", Entries: []Entry{{Freight, -18000}, {Cash, 18000}}})
-	plant(ago(12), Voucher{Type: "Payment", Party: "Ganesh Packaging", Narration: "Payment to Ganesh Packaging via RTGS (bill GP-0911)",
-		Entries: []Entry{{"Ganesh Packaging", -28400}, {Bank, 28400}}})
-	plant(ago(11), Voucher{Type: "Payment", Party: "Ganesh Packaging", Narration: "Payment to Ganesh Packaging via RTGS (bill GP-0911)",
-		Entries: []Entry{{"Ganesh Packaging", -28400}, {Bank, 28400}}})
-	plant(ago(10), Voucher{Type: "Receipt", Party: "Iyer & Sons", Narration: "Cheque 004512 from Iyer & Sons deposited",
-		Entries: []Entry{{Bank, -45000}, {"Iyer & Sons", 45000}}})
-	plant(ago(8), Voucher{Type: "Payment", Party: "Iyer & Sons", Narration: "Cheque 004512 from Iyer & Sons returned unpaid (insufficient funds)",
-		Entries: []Entry{{"Iyer & Sons", -45000}, {Bank, 45000}}})
-	plant(ago(8), Voucher{Type: "Payment", Narration: "Cheque return charges incl GST", Entries: []Entry{{BankChg, -590}, {Bank, 590}}})
-	plant(ago(6), Voucher{Type: "Payment", Narration: "Cash purchase of hand tools for the workshop", Entries: []Entry{{Repairs, -12500}, {Cash, 12500}}})
+	freight := amt(20000)
+	ftax, ftotal := taxEntries(pf.TaxIn, freight, -1)
+	plant(ago(52), Voucher{Type: "Purchase", Party: pf.FreightSupplier, Narration: fmt.Sprintf("Freight bill %s (%s, 3 trips)", map[bool]string{true: "OL/TN/7320", false: "KL/DXB/7320"}[pf.Scale == 1], pf.FreightTrip),
+		Entries: append(append([]Entry{{Freight, -freight}}, ftax...), Entry{pf.FreightSupplier, ftotal})})
+	plant(ago(20), Voucher{Type: "Payment", Narration: "Cash withdrawn for petty expenses", Entries: []Entry{{Cash, -amt(50000)}, {Bank, amt(50000)}}})
+	plant(ago(18), Voucher{Type: "Payment", Narration: "Cash paid for urgent freight to " + pf.CashFreightTrip, Entries: []Entry{{Freight, -amt(18000)}, {Cash, amt(18000)}}})
+	twice, twiceBill := amt(28400), map[bool]string{true: "GP-0911", false: "DRP-0911"}[pf.Scale == 1]
+	plant(ago(12), Voucher{Type: "Payment", Party: pf.TwiceSupplier, Narration: "Payment to " + pf.TwiceSupplier + " via " + pf.Transfer + " (bill " + twiceBill + ")",
+		Entries: []Entry{{pf.TwiceSupplier, -twice}, {Bank, twice}}})
+	plant(ago(11), Voucher{Type: "Payment", Party: pf.TwiceSupplier, Narration: "Payment to " + pf.TwiceSupplier + " via " + pf.Transfer + " (bill " + twiceBill + ")",
+		Entries: []Entry{{pf.TwiceSupplier, -twice}, {Bank, twice}}})
+	bounce := amt(45000)
+	plant(ago(10), Voucher{Type: "Receipt", Party: pf.SlowCustomer, Narration: "Cheque 004512 from " + pf.SlowCustomer + " deposited",
+		Entries: []Entry{{Bank, -bounce}, {pf.SlowCustomer, bounce}}})
+	plant(ago(8), Voucher{Type: "Payment", Party: pf.SlowCustomer, Narration: "Cheque 004512 from " + pf.SlowCustomer + " returned unpaid (insufficient funds)",
+		Entries: []Entry{{pf.SlowCustomer, -bounce}, {Bank, bounce}}})
+	chg := map[bool]float64{true: 590, false: 52.5}[pf.Scale == 1] // UAE: AED 50 + 5% VAT
+	plant(ago(8), Voucher{Type: "Payment", Narration: "Cheque return charges incl " + pf.TaxName, Entries: []Entry{{BankChg, -chg}, {Bank, chg}}})
+	plant(ago(6), Voucher{Type: "Payment", Narration: "Cash purchase of hand tools for the workshop", Entries: []Entry{{Repairs, -amt(12500)}, {Cash, amt(12500)}}})
 	saleN, recN := 0, 0
 
 	for m := time.Date(from.Year(), from.Month(), 1, 0, 0, 0, 0, time.UTC); !m.After(to); m = m.AddDate(0, 1, 0) {
@@ -215,18 +317,40 @@ func Generate(from, to time.Time, educational bool, perDay int, seed int64, inve
 				}
 				p.Vouchers = append(p.Vouchers, v)
 			}
-			// GST for the previous month is paid on the 18th (2nd in Educational Mode): output tax less input credit.
-			if (d == 18 || (educational && d == 2)) && gstBy[day.AddDate(0, -1, 0).Format("200601")] != nil {
-				g := gstBy[day.AddDate(0, -1, 0).Format("200601")]
-				if net := math.Round((g.outC+g.outS-g.inC-g.inS)*100) / 100; net > 0 {
-					add(Voucher{Type: "Payment", Narration: "GST paid for " + day.AddDate(0, -1, 0).Format("January 2006") + " (GSTR-3B)",
-						Entries: []Entry{{CGSTOut, -g.outC}, {SGSTOut, -g.outS}, {CGSTIn, g.inC}, {SGSTIn, g.inS}, {Bank, net}}})
+			// Tax for the last period: GST for the previous month on the 18th (2nd in Educational Mode);
+			// UAE VAT for the previous quarter on the 27th of the month after it ends (due by the 28th).
+			due, prev, label := false, "", ""
+			if pf.Quarterly {
+				if d == 27 && (day.Month()-1)%3 == 0 {
+					q := day.AddDate(0, -1, 0)
+					due, prev, label = true, period(q), fmt.Sprintf("VAT paid for Q%d %d (VAT return)", (int(q.Month())-1)/3+1, q.Year())
+				}
+			} else if d == 18 || (educational && d == 2) {
+				due, prev, label = true, period(day.AddDate(0, -1, 0)), "GST paid for "+day.AddDate(0, -1, 0).Format("January 2006")+" (GSTR-3B)"
+			}
+			if g := taxBy[prev]; due && g != nil {
+				net := 0.0
+				var es []Entry
+				for i, l := range pf.TaxOut {
+					es, net = append(es, Entry{l, -g.out[i]}), net+g.out[i]
+				}
+				for i, l := range pf.TaxIn {
+					es, net = append(es, Entry{l, g.in[i]}), net-g.in[i]
+				}
+				if net = math.Round(net*100) / 100; net > 0 {
+					add(Voucher{Type: "Payment", Narration: label, Entries: append(es, Entry{Bank, net})})
 				}
 			}
 			for _, v := range planted[ds] {
 				if v.Type == "Purchase" {
 					a := acc(day)
-					a.inC, a.inS = a.inC+1800, a.inS+1800
+					for _, e := range v.Entries {
+						for i, l := range pf.TaxIn {
+							if e.Ledger == l {
+								a.in[i] -= e.Amount
+							}
+						}
+					}
 				}
 				add(v)
 			}
@@ -237,99 +361,113 @@ func Generate(from, to time.Time, educational bool, perDay int, seed int64, inve
 				for range 2 {
 					c := Customers[r.Intn(len(Customers))]
 					if saleN++; stories && saleN%4 == 0 {
-						c = "Gupta Electricals" // the biggest customer: about a third of sales
+						c = pf.BigCustomer // the biggest customer: about a third of sales
 					}
 					it := saleable[r.Intn(len(saleable))]
 					if it.Name == "Hydraulic Pump HP-200" && day.Month() > time.July {
 						it = saleable[r.Intn(5)] // the pump stops selling after July: slow mover
 					}
-					qty := math.Max(1, math.Round(r100(15000+float64(r.Intn(220000)))/it.Rate))
+					qty := math.Max(1, math.Round(rnd(15000+float64(r.Intn(220000)))/it.Rate))
 					if stock[it.Name] < qty { // replenish before selling, so stock never goes negative
 						s := Suppliers[r.Intn(len(Suppliers))]
 						buy := it.BuyPrice
 						if stories {
-							s = itemSupplier[it.Name]
-							if s == "Lakshmi Chemicals" && !day.Before(priceUp) {
-								buy = math.Round(it.BuyPrice*1.08/10) * 10 // ₹980 -> ₹1,060
+							s = pf.ItemSupplier[it.Name]
+							if s == pf.PriceSupplier && !day.Before(priceUp) {
+								buy = math.Round(it.BuyPrice*1.08/10*float64(pf.scaleDiv())) * 10 / float64(pf.scaleDiv()) // ₹980 -> ₹1,060; AED 98 -> AED 106
 							}
 						}
 						bq := math.Ceil(qty*1.5 - stock[it.Name])
 						taxable := bq * buy
-						c9, s9 := gst(taxable), gst(taxable)
+						te, tt := taxEntries(pf.TaxIn, taxable, -1)
 						add(Voucher{Type: "Purchase", Party: s, Narration: "Material purchased from " + s,
-							Entries:   []Entry{{Purchases, -taxable}, {CGSTIn, -c9}, {SGSTIn, -s9}, {s, taxable + c9 + s9}},
+							Entries:   append(append([]Entry{{pf.Purchases, -taxable}}, te...), Entry{s, tt}),
 							Inventory: []Inv{{it.Name, bq, buy}}})
 						stock[it.Name] += bq
 						a := acc(day)
-						a.inC, a.inS = a.inC+c9, a.inS+s9
+						for i := range pf.TaxIn {
+							a.in[i] += tax(taxable)
+						}
 					}
 					stock[it.Name] -= qty
 					taxable := qty * it.Rate
-					c9, s9 := gst(taxable), gst(taxable)
+					te, tt := taxEntries(pf.TaxOut, taxable, 1)
 					add(Voucher{Type: "Sales", Party: c, Narration: "Goods sold to " + c,
-						Entries:   []Entry{{c, -(taxable + c9 + s9)}, {Sales, taxable}, {CGSTOut, c9}, {SGSTOut, s9}},
+						Entries:   append([]Entry{{c, -tt}, {pf.Sales, taxable}}, te...),
 						Inventory: []Inv{{it.Name, -qty, it.Rate}}})
 					a := acc(day)
-					a.outC, a.outS = a.outC+c9, a.outS+s9
+					for i := range pf.TaxOut {
+						a.out[i] += tax(taxable)
+					}
 				}
 				for range 2 {
-					c, ra := Customers[r.Intn(len(Customers))], r100(20000+float64(r.Intn(240000)))
+					c, ra := Customers[r.Intn(len(Customers))], rnd(20000+float64(r.Intn(240000)))
 					if recN++; stories && recN%4 == 0 {
-						c = "Gupta Electricals" // pays in step with its share of sales
+						c = pf.BigCustomer // pays in step with its share of sales
 					}
-					if stories && c == "Iyer & Sons" && day.After(iyerSlow) {
-						c = "Reddy Agro Foods" // Iyer & Sons has stopped paying
+					if stories && c == pf.SlowCustomer && day.After(slowFrom) {
+						c = pf.StandInCustomer // the slow customer has stopped paying
 					}
-					add(Voucher{Type: "Receipt", Party: c, Narration: "Payment received from " + c + " via NEFT",
+					add(Voucher{Type: "Receipt", Party: c, Narration: "Payment received from " + c + " via " + pf.TransferIn,
 						Entries: []Entry{{Bank, -ra}, {c, ra}}})
 				}
-				s2, pa := Suppliers[r.Intn(len(Suppliers))], r100(15000+float64(r.Intn(160000)))
+				s2, pa := Suppliers[r.Intn(len(Suppliers))], rnd(15000+float64(r.Intn(160000)))
 				if stories { // pay whoever has the oldest unpaid bill, as a real accounts team would
 					oldest := ""
 					for _, sup := range Suppliers {
-						if bills := openRefs[sup]; len(bills) > 0 && (sup != "Om Logistics" || !day.After(omUnpaid)) {
+						if bills := openRefs[sup]; len(bills) > 0 && (sup != pf.FreightSupplier || !day.After(freightUnpaid)) {
 							if oldest == "" || bills[0].Name < openRefs[oldest][0].Name {
 								oldest = sup
 							}
 						}
 					}
 					if oldest != "" {
-						s2, pa = oldest, math.Min(r100(openRefs[oldest][0].Amount+50), 400000) // settle that bill
+						settle := r100(openRefs[oldest][0].Amount + 50) // bill amounts are already in local currency: round, don't rescale
+						if pf.Scale != 1 {
+							settle = math.Round((openRefs[oldest][0].Amount+5)/10) * 10
+						}
+						s2, pa = oldest, math.Min(settle, amt(400000)) // settle that bill
 					}
 				}
-				if stories && s2 == "Om Logistics" && day.After(omUnpaid) {
-					s2 = "Sai Raw Materials" // Om Logistics' freight bill stays unpaid (MSME 45-day rule)
+				if stories && s2 == pf.FreightSupplier && day.After(freightUnpaid) {
+					s2 = pf.StandInSupplier // the freight bill stays unpaid (MSME 45-day rule in India)
 				}
-				add(Voucher{Type: "Payment", Party: s2, Narration: "Payment to " + s2 + " via RTGS",
+				add(Voucher{Type: "Payment", Party: s2, Narration: "Payment to " + s2 + " via " + pf.Transfer,
 					Entries: []Entry{{s2, -pa}, {Bank, pa}}})
 			}
 			if d == 1 {
-				add(Voucher{Type: "Payment", Narration: "Monthly office rent", Entries: []Entry{{"Office Rent", -45000}, {Bank, 45000}}})
-				add(Voucher{Type: "Payment", Narration: "Salaries for previous month", Entries: []Entry{{"Salaries & Wages", -320000}, {Bank, 320000}}})
+				add(Voucher{Type: "Payment", Narration: "Monthly office rent", Entries: []Entry{{"Office Rent", -pf.Rent}, {Bank, pf.Rent}}})
+				add(Voucher{Type: "Payment", Narration: "Salaries for previous month", Entries: []Entry{{"Salaries & Wages", -pf.Salaries}, {Bank, pf.Salaries}}})
 			}
 			if d == 2 {
-				e, what := r100(6000+float64(r.Intn(12000))), "Electricity bill"
-				if stories && !day.Before(powerUp) {
-					e, what = r100(e*2.4+30000), "Electricity bill (new furnace running)"
+				e, what := rnd(6000+float64(r.Intn(12000))), "Electricity bill"
+				if !pf.isIndia() {
+					what = "DEWA bill"
 				}
-				add(Voucher{Type: "Payment", Narration: what, Entries: []Entry{{"Electricity Charges", -e}, {Bank, e}}})
+				if stories && !day.Before(powerUp) {
+					e, what = rnd(e/pf.Scale*2.4+30000), what+" (new furnace running)"
+				}
+				add(Voucher{Type: "Payment", Narration: what, Entries: []Entry{{pf.Electricity, -e}, {Bank, e}}})
 			}
 		}
 	}
 	return p
 }
 
+func (pf Profile) isIndia() bool { return pf.Scale == 1 }
+
+// scaleDiv is 1 for rupees and 10 for dirhams: price rounding works on the same digits.
+func (pf Profile) scaleDiv() int {
+	if pf.Scale == 1 {
+		return 1
+	}
+	return 10
+}
+
 func LedgerXML(l Ledger) string {
 	extra := ""
-	if l.Name == Bank {
-		extra += `<OPENINGBALANCE>-2500000.00</OPENINGBALANCE>` // ₹25 lakh debit balance at books beginning
-	}
-	if l.Name == Capital { // capital = opening bank + opening stock, so opening balances tally
-		var stockValue float64
-		for _, it := range Items {
-			stockValue += it.OpeningQty * it.BuyPrice
-		}
-		extra += fmt.Sprintf(`<OPENINGBALANCE>%.2f</OPENINGBALANCE>`, 2500000+stockValue)
+	if l.Opening != 0 {
+		extra += fmt.Sprintf(`<OPENINGBALANCE>%.2f</OPENINGBALANCE>`, l.Opening)
 	}
 	if l.Email != "" {
 		extra += `<EMAIL>` + tally.Esc(l.Email) + `</EMAIL>`

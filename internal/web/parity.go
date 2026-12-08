@@ -579,7 +579,7 @@ func (s *Server) shareLink(ctx context.Context, sess Session, co, party string, 
 	return base + "/s/" + token + "?lang=" + lang, exp.Format("2 Jan 2006"), nil
 }
 
-var sharePage = template.Must(template.New("s").Parse(`<!doctype html><html lang="{{.Lang}}"><head><meta charset="utf-8">
+var sharePage = template.Must(template.New("s").Parse(`<!doctype html><html lang="{{.Lang}}"{{if eq .Lang "ar"}} dir="rtl"{{end}}><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex, nofollow">
 <title>{{.L.Title}} — {{.Company}}</title><link rel="stylesheet" href="/app.css"></head>
 <body><main class="main"><div class="card"><h2>{{.Company}}</h2>

@@ -31,6 +31,7 @@ type Batch struct {
 	IdempotencyKey string   `json:"idempotency_key"`
 	CompanyGUID    string   `json:"company_guid"`
 	CompanyName    string   `json:"company_name"`
+	CompanyCountry string   `json:"company_country,omitempty"` // Tally's country for the company: sets currency and tax
 	Kind           string   `json:"kind"`
 	FromAlterID    int64    `json:"from_alter_id"` // exclusive
 	ToAlterID      int64    `json:"to_alter_id"`   // inclusive
@@ -57,6 +58,8 @@ func (b *Batch) Validate() error {
 		return errors.New("company_guid: required, max 128 chars")
 	case len(b.CompanyName) > 512:
 		return errors.New("company_name: max 512 chars")
+	case len(b.CompanyCountry) > 64:
+		return errors.New("company_country: max 64 chars")
 	case !Kinds[b.Kind]:
 		return fmt.Errorf("kind %q is not allowed", b.Kind)
 	case len(b.Records) > MaxRecordsPerBatch:
